@@ -7,12 +7,14 @@ import logging
 import re
 from contextlib import nullcontext
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from mongoengine import connect
 from pycoshark.mongomodels import (
     Commit,
+    GpuLinkResult,
     Issue,
     IssueSystem,
     Project,
@@ -115,6 +117,27 @@ class GpuLinkSHARK:
                 linked_ids, decision_record = self.evaluate_commit(commit, repo_slug, candidates_by_id)
                 if jsonl_file is not None and decision_record is not None:
                     jsonl_file.write(json.dumps(decision_record) + "\n")
+                if decision_record is not None and not self._cfg.dry_run:
+                    candidates_audit = [
+                        {
+                            "external_id": num,
+                            "issue_id": candidates_by_id[num].issue.id,
+                            "is_pull_request": info["is_pull_request"],
+                            "probability": info["probability"],
+                            "linked": info["linked"],
+                        }
+                        for num, info in decision_record["candidates"].items()
+                    ]
+                    GpuLinkResult.objects(commit_id=commit.id).update_one(
+                        set__vcs_system_id=vcs_system.id,
+                        set__issue_system_id=issue_system.id,
+                        set__linked_issue_ids=linked_ids,
+                        set__candidates=candidates_audit,
+                        set__model=self._cfg.clef_model,
+                        set__threshold=self._cfg.threshold,
+                        set__created_at=datetime.now(timezone.utc),
+                        upsert=True,
+                    )
                 if linked_ids:
                     if self._cfg.dry_run:
                         self._log.info("[DRY-RUN] %s -> %s", commit.revision_hash, linked_ids)

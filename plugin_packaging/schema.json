@@ -13,6 +13,105 @@
                     "reference_to": "issue"
                 }
             ]
+        },
+        {
+            "collection_name": "gpu_link_result",
+            "desc": "Per-commit issue/PR linking audit records from gpuLinkSHARK.",
+            "fields": [
+                {
+                    "type": "ObjectIdType",
+                    "logical_type": "OID",
+                    "field_name": "_id",
+                    "desc": "Identifier of the document."
+                },
+                {
+                    "type": "ObjectIdType",
+                    "logical_type": "RID",
+                    "reference_to": "commit",
+                    "field_name": "commit_id",
+                    "desc": "ObjectID of the commit."
+                },
+                {
+                    "type": "ObjectIdType",
+                    "logical_type": "RID",
+                    "reference_to": "vcs_system",
+                    "field_name": "vcs_system_id",
+                    "desc": "ObjectID of the vcs_system."
+                },
+                {
+                    "type": "ObjectIdType",
+                    "logical_type": "RID",
+                    "reference_to": "issue_system",
+                    "field_name": "issue_system_id",
+                    "desc": "ObjectID of the issue_system."
+                },
+                {
+                    "type": "ArrayType",
+                    "sub_type": "ObjectIdType",
+                    "logical_type": "RID",
+                    "reference_to": "issue",
+                    "field_name": "linked_issue_ids",
+                    "desc": "Issue IDs linked to this commit."
+                },
+                {
+                    "type": "ArrayType",
+                    "sub_type": "StructType",
+                    "logical_type": "List",
+                    "field_name": "candidates",
+                    "desc": "Evaluated candidate numbers and Clef probabilities.",
+                    "fields": [
+                        {
+                            "type": "StringType",
+                            "logical_type": "ID",
+                            "field_name": "external_id",
+                            "desc": "Candidate issue/PR number."
+                        },
+                        {
+                            "type": "ObjectIdType",
+                            "logical_type": "RID",
+                            "reference_to": "issue",
+                            "field_name": "issue_id",
+                            "desc": "ObjectID of the candidate issue."
+                        },
+                        {
+                            "type": "BooleanType",
+                            "logical_type": "Boolean",
+                            "field_name": "is_pull_request",
+                            "desc": "Whether the candidate is a pull request."
+                        },
+                        {
+                            "type": "FloatType",
+                            "logical_type": "Score",
+                            "field_name": "probability",
+                            "desc": "Clef noul probability."
+                        },
+                        {
+                            "type": "BooleanType",
+                            "logical_type": "Boolean",
+                            "field_name": "linked",
+                            "desc": "Whether probability met the threshold."
+                        }
+                    ]
+                },
+                {
+                    "type": "StringType",
+                    "logical_type": "Name",
+                    "field_name": "model",
+                    "desc": "Clef model identifier used."
+                },
+                {
+                    "type": "FloatType",
+                    "logical_type": "Score",
+                    "field_name": "threshold",
+                    "desc": "Probability threshold applied."
+                },
+                {
+                    "type": "DateType",
+                    "logical_type": "Date",
+                    "field_name": "created_at",
+                    "desc": "UTC timestamp when stored."
+                }
+            ]
         }
     ]
 }
