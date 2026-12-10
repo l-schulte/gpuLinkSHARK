@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import logging
 import re
-from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -108,20 +107,19 @@ class GpuLinkSHARK:
         target_label = ", ".join(slug for _, slug, _ in targets)
         self._log.info("Processing %d commits for %s", total_commits, target_label)
 
-        jsonl_path = Path(self._cfg.dry_run_jsonl) if self._cfg.dry_run_jsonl else None
-        if jsonl_path is not None:
-            jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+        write_dry_run_jsonl = bool(self._cfg.dry_run and self._cfg.dry_run_jsonl)
+        dry_run_records: list[dict[str, Any]] = []
 
         next_progress_pct = 5
-        with (jsonl_path.open("w", encoding="utf-8") if jsonl_path is not None else nullcontext()) as jsonl_file:
-            for idx, commit in enumerate(commits, start=1):
-                all_linked_ids: list[Any] = []
-                seen_issue_ids: set[Any] = set()
-                for issue_system, repo_slug, candidates_by_id in targets:
-                    linked_ids, decision_record = self.evaluate_commit(commit, repo_slug, candidates_by_id)
-                    if jsonl_file is not None and decision_record is not None:
-                        jsonl_file.write(json.dumps(decision_record) + "\n")
-                    if decision_record is not None and not self._cfg.dry_run:
+        for idx, commit in enumerate(commits, start=1):
+            all_linked_ids: list[Any] = []
+            seen_issue_ids: set[Any] = set()
+            for issue_system, repo_slug, candidates_by_id in targets:
+                linked_ids, decision_record = self.evaluate_commit(commit, repo_slug, candidates_by_id)
+                if decision_record is not None:
+                    if write_dry_run_jsonl:
+                        dry_run_records.append(decision_record)
+                    if not self._cfg.dry_run:
                         candidates_audit = [
                             {
                                 "external_id": num,
@@ -141,29 +139,34 @@ class GpuLinkSHARK:
                             set__created_at=datetime.now(timezone.utc),
                             upsert=True,
                         )
-                    for issue_id in linked_ids:
-                        if issue_id not in seen_issue_ids:
-                            seen_issue_ids.add(issue_id)
-                            all_linked_ids.append(issue_id)
-                if all_linked_ids:
-                    if self._cfg.dry_run:
-                        self._log.info("[DRY-RUN] %s -> %s", commit.revision_hash, all_linked_ids)
-                    else:
-                        Commit.objects(id=commit.id).update_one(set__linked_issue_ids=all_linked_ids)
-                    total_links += len(all_linked_ids)
-                pct = (idx * 100) // total_commits
-                if pct >= next_progress_pct:
-                    self._log.info(
-                        "Progress %s: %d/%d commits (%d%%), %d links created",
-                        target_label,
-                        idx,
-                        total_commits,
-                        pct,
-                        total_links,
-                    )
-                    next_progress_pct = ((pct // 5) + 1) * 5
+                for issue_id in linked_ids:
+                    if issue_id not in seen_issue_ids:
+                        seen_issue_ids.add(issue_id)
+                        all_linked_ids.append(issue_id)
+            if all_linked_ids:
+                if self._cfg.dry_run:
+                    self._log.info("[DRY-RUN] %s -> %s", commit.revision_hash, all_linked_ids)
+                else:
+                    Commit.objects(id=commit.id).update_one(set__linked_issue_ids=all_linked_ids)
+                total_links += len(all_linked_ids)
+            pct = (idx * 100) // total_commits
+            if pct >= next_progress_pct:
+                self._log.info(
+                    "Progress %s: %d/%d commits (%d%%), %d links created",
+                    target_label,
+                    idx,
+                    total_commits,
+                    pct,
+                    total_links,
+                )
+                next_progress_pct = ((pct // 5) + 1) * 5
 
-        if jsonl_path is not None:
+        if write_dry_run_jsonl:
+            jsonl_path = Path(self._cfg.dry_run_jsonl)  # type: ignore[arg-type]
+            jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+            with jsonl_path.open("w", encoding="utf-8") as jsonl_file:
+                for record in dry_run_records:
+                    jsonl_file.write(json.dumps(record) + "\n")
             self._log.info("Wrote dry-run decisions to %s", jsonl_path)
         self._log.info("Finished linking %s: %d total links created", target_label, total_links)
         return total_links

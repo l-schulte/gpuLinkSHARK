@@ -446,6 +446,20 @@ class TestGpuLinkSHARK(unittest.TestCase):
             self.assertFalse(rec["candidates"]["20"]["linked"])
             self.assertEqual(rec["linked_issue_ids"], ["obj-10"])
 
+    def test_dry_run_jsonl_ignored_when_not_dry_run(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            jsonl_file = Path(tmpdir) / "decisions.jsonl"
+            cfg = _make_config(limit=1, dry_run=False, dry_run_jsonl=str(jsonl_file))
+            commit = _FakeObj(id="cid-1", revision_hash="c1", message="Fixes #10")
+            issue_10 = _FakeObj(id="obj-10", external_id="10", title="Bug", is_pull_request=False, status="open", created_at=None)
+            response_payload = {"answers": {"ref_10": {"type": "noul", "noul": 0.95}}}
+
+            self._run_with_mock_db(cfg, [commit], [issue_10], response_payload)
+            self.assertFalse(jsonl_file.exists())
+
     def test_run_saves_linked_issues_and_pull_requests(self) -> None:
         cfg = _make_config(dry_run=False)
         commit = _FakeObj(id="cid-1", revision_hash="c1", message="Fixes #10, merged PR #20", linked_issue_ids=[])
