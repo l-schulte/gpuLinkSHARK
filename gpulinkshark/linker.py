@@ -18,8 +18,6 @@ from pycoshark.mongomodels import (
     Issue,
     IssueSystem,
     Project,
-    PullRequest,
-    PullRequestSystem,
     VCSSystem,
 )
 from pycoshark.utils import create_mongodb_uri_string
@@ -91,14 +89,9 @@ class GpuLinkSHARK:
             raise OptimalPathError(f"Expected at least 1 IssueSystem for {self._cfg.project_name!r}, found 0")
 
         targets: list[tuple[Any, str, dict[str, CandidateMeta]]] = []
-        filter_pr_by_slug = len(issue_systems) > 1
         for issue_system in issue_systems:
             repo_slug = self._extract_github_slug(issue_system.url)
-            candidates_by_id = self._build_candidate_index(
-                project.id,
-                issue_system.id,
-                repo_slug=repo_slug if filter_pr_by_slug else None,
-            )
+            candidates_by_id = self._build_candidate_index(issue_system.id)
             self._log.info("Loaded %d Issue/PR candidates for %s", len(candidates_by_id), repo_slug)
             targets.append((issue_system, repo_slug, candidates_by_id))
 
@@ -314,28 +307,8 @@ class GpuLinkSHARK:
             raise OptimalPathError(f"Expected exactly 1 {label}, found {len(items)}")
         return items[0]
 
-    @classmethod
-    def _build_candidate_index(
-        cls,
-        project_id: Any,
-        issue_system_id: Any,
-        repo_slug: str | None = None,
-    ) -> dict[str, CandidateMeta]:
-        pr_systems = list(PullRequestSystem.objects(project_id=project_id))
-        if repo_slug is not None:
-            pr_systems = [
-                prs
-                for prs in pr_systems
-                if getattr(prs, "url", None) and cls._extract_github_slug(prs.url) == repo_slug
-            ]
-        pr_sys_ids = [prs.id for prs in pr_systems]
-        prs_by_ext_id: dict[str, PullRequest] = {}
-        if pr_sys_ids:
-            for pr in PullRequest.objects(pull_request_system_ids__in=pr_sys_ids):
-                if not pr.external_id:
-                    raise OptimalPathError(f"PullRequest {pr.id} is missing external_id")
-                prs_by_ext_id[pr.external_id] = pr
-
+    @staticmethod
+    def _build_candidate_index(issue_system_id: Any) -> dict[str, CandidateMeta]:
         index: dict[str, CandidateMeta] = {}
         for issue in Issue.objects(issue_system_ids=issue_system_id):
             if not issue.external_id:
@@ -343,24 +316,14 @@ class GpuLinkSHARK:
             if issue.external_id in index:
                 raise OptimalPathError(f"Duplicate Issue external_id {issue.external_id!r}")
 
-            pr = prs_by_ext_id.get(issue.external_id)
-            is_pr = bool(getattr(issue, "is_pull_request", False) or pr is not None)
-            title = issue.title or (pr.title if pr is not None else "") or ""
             created_at = issue.created_at.isoformat() if getattr(issue, "created_at", None) else None
             index[issue.external_id] = CandidateMeta(
                 external_id=issue.external_id,
                 issue=issue,
-                title=title,
-                is_pull_request=is_pr,
+                title=issue.title or "",
+                is_pull_request=bool(getattr(issue, "is_pull_request", False)),
                 status=getattr(issue, "status", None),
                 created_at_iso=created_at,
-            )
-
-        missing_pr_issues = set(prs_by_ext_id.keys()) - set(index.keys())
-        if missing_pr_issues:
-            sample = sorted(missing_pr_issues)[:5]
-            raise OptimalPathError(
-                f"PullRequest documents lack corresponding Issue documents for external_ids: {sample}"
             )
 
         return index

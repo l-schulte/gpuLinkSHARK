@@ -291,7 +291,6 @@ class TestGpuLinkSHARK(unittest.TestCase):
         cfg: Config,
         commits: list,
         issues: list,
-        pull_requests: list,
         response_payload: dict[str, object],
         issue_systems: list | None = None,
     ) -> int:
@@ -319,9 +318,7 @@ class TestGpuLinkSHARK(unittest.TestCase):
             patch("gpulinkshark.linker.Project") as mock_proj,
             patch("gpulinkshark.linker.VCSSystem") as mock_vcs,
             patch("gpulinkshark.linker.IssueSystem") as mock_its,
-            patch("gpulinkshark.linker.PullRequestSystem") as mock_prs,
             patch("gpulinkshark.linker.Issue") as mock_issue,
-            patch("gpulinkshark.linker.PullRequest") as mock_pr,
             patch("gpulinkshark.linker.Commit") as mock_commit,
             patch("gpulinkshark.linker.GpuLinkResult") as mock_audit,
             patch("urllib.request.urlopen", side_effect=lambda *args, **kwargs: _FakeHTTPResponse(response_payload)),
@@ -329,13 +326,11 @@ class TestGpuLinkSHARK(unittest.TestCase):
             mock_proj.objects.return_value = [_FakeObj(id="proj-1")]
             mock_vcs.objects.return_value = [_FakeObj(id="vcs-1")]
             mock_its.objects.return_value = issue_systems or [_FakeObj(id="its-1", url="https://github.com/octo/repo")]
-            mock_prs.objects.return_value = [_FakeObj(id="prs-1")] if pull_requests else []
             mock_issue.objects.side_effect = (
                 (lambda issue_system_ids=None: [i for i in issues if getattr(i, "issue_system_id", None) == issue_system_ids])
                 if issue_systems and len(issue_systems) > 1
                 else (lambda **kw: issues)
             )
-            mock_pr.objects.return_value = pull_requests
             mock_commit.objects.side_effect = lambda **kw: _QueryStub(
                 commits,
                 on_update=lambda upd: self._updated.append((kw.get("id"), upd)),
@@ -366,7 +361,7 @@ class TestGpuLinkSHARK(unittest.TestCase):
         issue_10 = _FakeObj(id="obj-10", external_id="10", title="Bug", is_pull_request=False, status="open", created_at=None)
         response_payload = {"answers": {"ref_10": {"type": "noul", "noul": 0.95}}}
 
-        total = self._run_with_mock_db(cfg, [c1, c2], [issue_10], [], response_payload)
+        total = self._run_with_mock_db(cfg, [c1, c2], [issue_10], response_payload)
         self.assertEqual(total, 1)
         self.assertEqual(save_calls, 0)
         self.assertEqual(c1.linked_issue_ids, [])
@@ -407,7 +402,6 @@ class TestGpuLinkSHARK(unittest.TestCase):
             cfg,
             [c1],
             [issue_10, issue_20],
-            [],
             response_payload,
             issue_systems=issue_systems,
         )
@@ -442,7 +436,7 @@ class TestGpuLinkSHARK(unittest.TestCase):
                 }
             }
 
-            self._run_with_mock_db(cfg, [_CommitStub()], [issue_10, issue_20], [], response_payload)
+            self._run_with_mock_db(cfg, [_CommitStub()], [issue_10, issue_20], response_payload)
 
             lines = jsonl_file.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(lines), 1)
@@ -455,9 +449,8 @@ class TestGpuLinkSHARK(unittest.TestCase):
     def test_run_saves_linked_issues_and_pull_requests(self) -> None:
         cfg = _make_config(dry_run=False)
         commit = _FakeObj(id="cid-1", revision_hash="c1", message="Fixes #10, merged PR #20", linked_issue_ids=[])
-        issue_10 = _FakeObj(id="obj-10", external_id="10", title="Bug", status="closed", created_at=None)
-        issue_20 = _FakeObj(id="obj-20", external_id="20", title="Fix bug", status="closed", created_at=None)
-        pr_20 = _FakeObj(id="pr-20", external_id="20", title="Fix bug", status="merged", created_at=None)
+        issue_10 = _FakeObj(id="obj-10", external_id="10", title="Bug", is_pull_request=False, status="closed", created_at=None)
+        issue_20 = _FakeObj(id="obj-20", external_id="20", title="Fix bug", is_pull_request=True, status="closed", created_at=None)
         response_payload = {
             "answers": {
                 "ref_10": {"type": "noul", "noul": 0.95},
@@ -465,7 +458,7 @@ class TestGpuLinkSHARK(unittest.TestCase):
             }
         }
 
-        total = self._run_with_mock_db(cfg, [commit], [issue_10, issue_20], [pr_20], response_payload)
+        total = self._run_with_mock_db(cfg, [commit], [issue_10, issue_20], response_payload)
         self.assertEqual(total, 2)
         self.assertEqual(self._updated, [("cid-1", {"set__linked_issue_ids": ["obj-10", "obj-20"]})])
 
