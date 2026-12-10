@@ -41,6 +41,7 @@ def _ensure_test_deps() -> None:
                 "Project",
                 "PullRequestSystem",
                 "PullRequest",
+                "GpuLinkResult",
             ):
                 setattr(mongomodels, name, type(name, (_ModelStub,), {}))
 
@@ -292,8 +293,10 @@ class TestGpuLinkSHARK(unittest.TestCase):
         issues: list,
         pull_requests: list,
         response_payload: dict[str, object],
+        issue_systems: list | None = None,
     ) -> int:
         self._updated: list[tuple[object, object]] = []
+        self._audit_updated: list[tuple[object, object, object]] = []
 
         class _QueryStub(list):
             def __init__(self, items: list, on_update: object = None) -> None:
@@ -320,17 +323,26 @@ class TestGpuLinkSHARK(unittest.TestCase):
             patch("gpulinkshark.linker.Issue") as mock_issue,
             patch("gpulinkshark.linker.PullRequest") as mock_pr,
             patch("gpulinkshark.linker.Commit") as mock_commit,
-            patch("urllib.request.urlopen", return_value=_FakeHTTPResponse(response_payload)),
+            patch("gpulinkshark.linker.GpuLinkResult") as mock_audit,
+            patch("urllib.request.urlopen", side_effect=lambda *args, **kwargs: _FakeHTTPResponse(response_payload)),
         ):
             mock_proj.objects.return_value = [_FakeObj(id="proj-1")]
             mock_vcs.objects.return_value = [_FakeObj(id="vcs-1")]
-            mock_its.objects.return_value = [_FakeObj(id="its-1", url="https://github.com/octo/repo")]
+            mock_its.objects.return_value = issue_systems or [_FakeObj(id="its-1", url="https://github.com/octo/repo")]
             mock_prs.objects.return_value = [_FakeObj(id="prs-1")] if pull_requests else []
-            mock_issue.objects.return_value = issues
+            mock_issue.objects.side_effect = (
+                (lambda issue_system_ids=None: [i for i in issues if getattr(i, "issue_system_id", None) == issue_system_ids])
+                if issue_systems and len(issue_systems) > 1
+                else (lambda **kw: issues)
+            )
             mock_pr.objects.return_value = pull_requests
             mock_commit.objects.side_effect = lambda **kw: _QueryStub(
                 commits,
                 on_update=lambda upd: self._updated.append((kw.get("id"), upd)),
+            )
+            mock_audit.objects.side_effect = lambda **kw: _QueryStub(
+                [],
+                on_update=lambda upd: self._audit_updated.append((kw.get("commit_id"), kw.get("issue_system_id"), upd)),
             )
             return GpuLinkSHARK(cfg).run()
 
@@ -358,6 +370,54 @@ class TestGpuLinkSHARK(unittest.TestCase):
         self.assertEqual(total, 1)
         self.assertEqual(save_calls, 0)
         self.assertEqual(c1.linked_issue_ids, [])
+
+    def test_multi_issue_system_links_and_audits_per_issue_system(self) -> None:
+        cfg = _make_config(dry_run=False)
+        c1 = _FakeObj(id="cid-1", revision_hash="c1", message="Fixes #10 and #20")
+        issue_10 = _FakeObj(
+            id="obj-10",
+            issue_system_id="its-1",
+            external_id="10",
+            title="Bug in repo A",
+            is_pull_request=False,
+            status="open",
+            created_at=None,
+        )
+        issue_20 = _FakeObj(
+            id="obj-20",
+            issue_system_id="its-2",
+            external_id="20",
+            title="Bug in repo B",
+            is_pull_request=False,
+            status="open",
+            created_at=None,
+        )
+        response_payload = {
+            "answers": {
+                "ref_10": {"type": "noul", "noul": 0.95},
+                "ref_20": {"type": "noul", "noul": 0.90},
+            }
+        }
+        issue_systems = [
+            _FakeObj(id="its-1", url="https://github.com/octo/repo-a"),
+            _FakeObj(id="its-2", url="https://github.com/octo/repo-b"),
+        ]
+
+        total = self._run_with_mock_db(
+            cfg,
+            [c1],
+            [issue_10, issue_20],
+            [],
+            response_payload,
+            issue_systems=issue_systems,
+        )
+        self.assertEqual(total, 2)
+        self.assertEqual(self._updated, [("cid-1", {"set__linked_issue_ids": ["obj-10", "obj-20"]})])
+        self.assertEqual(len(self._audit_updated), 2)
+        self.assertEqual(self._audit_updated[0][0], "cid-1")
+        self.assertEqual(self._audit_updated[0][1], "its-1")
+        self.assertEqual(self._audit_updated[1][0], "cid-1")
+        self.assertEqual(self._audit_updated[1][1], "its-2")
 
     def test_dry_run_jsonl_records_accepted_and_rejected_candidates(self) -> None:
         import tempfile

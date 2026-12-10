@@ -86,14 +86,21 @@ class GpuLinkSHARK:
 
         project = self._get_single(Project.objects(name=self._cfg.project_name), f"Project {self._cfg.project_name!r}")
         vcs_system = self._get_single(VCSSystem.objects(project_id=project.id), f"VCSSystem for {self._cfg.project_name!r}")
-        issue_system = self._get_single(
-            IssueSystem.objects(project_id=project.id),
-            f"IssueSystem for {self._cfg.project_name!r}",
-        )
+        issue_systems = list(IssueSystem.objects(project_id=project.id))
+        if not issue_systems:
+            raise OptimalPathError(f"Expected at least 1 IssueSystem for {self._cfg.project_name!r}, found 0")
 
-        repo_slug = self._extract_github_slug(issue_system.url)
-        candidates_by_id = self._build_candidate_index(project.id, issue_system.id)
-        self._log.info("Loaded %d Issue/PR candidates for %s", len(candidates_by_id), repo_slug)
+        targets: list[tuple[Any, str, dict[str, CandidateMeta]]] = []
+        filter_pr_by_slug = len(issue_systems) > 1
+        for issue_system in issue_systems:
+            repo_slug = self._extract_github_slug(issue_system.url)
+            candidates_by_id = self._build_candidate_index(
+                project.id,
+                issue_system.id,
+                repo_slug=repo_slug if filter_pr_by_slug else None,
+            )
+            self._log.info("Loaded %d Issue/PR candidates for %s", len(candidates_by_id), repo_slug)
+            targets.append((issue_system, repo_slug, candidates_by_id))
 
         total_links = 0
         commits_qs = Commit.objects(vcs_system_ids=vcs_system.id).only(
@@ -105,7 +112,8 @@ class GpuLinkSHARK:
         # Materialize lightweight commit tuples so long-running Clef HTTP calls cannot hit MongoDB's cursor timeout.
         commits = list(commits_qs)
         total_commits = len(commits)
-        self._log.info("Processing %d commits for %s", total_commits, repo_slug)
+        target_label = ", ".join(slug for _, slug, _ in targets)
+        self._log.info("Processing %d commits for %s", total_commits, target_label)
 
         jsonl_path = Path(self._cfg.dry_run_jsonl) if self._cfg.dry_run_jsonl else None
         if jsonl_path is not None:
@@ -114,41 +122,47 @@ class GpuLinkSHARK:
         next_progress_pct = 5
         with (jsonl_path.open("w", encoding="utf-8") if jsonl_path is not None else nullcontext()) as jsonl_file:
             for idx, commit in enumerate(commits, start=1):
-                linked_ids, decision_record = self.evaluate_commit(commit, repo_slug, candidates_by_id)
-                if jsonl_file is not None and decision_record is not None:
-                    jsonl_file.write(json.dumps(decision_record) + "\n")
-                if decision_record is not None and not self._cfg.dry_run:
-                    candidates_audit = [
-                        {
-                            "external_id": num,
-                            "issue_id": candidates_by_id[num].issue.id,
-                            "is_pull_request": info["is_pull_request"],
-                            "probability": info["probability"],
-                            "linked": info["linked"],
-                        }
-                        for num, info in decision_record["candidates"].items()
-                    ]
-                    GpuLinkResult.objects(commit_id=commit.id).update_one(
-                        set__vcs_system_id=vcs_system.id,
-                        set__issue_system_id=issue_system.id,
-                        set__linked_issue_ids=linked_ids,
-                        set__candidates=candidates_audit,
-                        set__model=self._cfg.clef_model,
-                        set__threshold=self._cfg.threshold,
-                        set__created_at=datetime.now(timezone.utc),
-                        upsert=True,
-                    )
-                if linked_ids:
+                all_linked_ids: list[Any] = []
+                seen_issue_ids: set[Any] = set()
+                for issue_system, repo_slug, candidates_by_id in targets:
+                    linked_ids, decision_record = self.evaluate_commit(commit, repo_slug, candidates_by_id)
+                    if jsonl_file is not None and decision_record is not None:
+                        jsonl_file.write(json.dumps(decision_record) + "\n")
+                    if decision_record is not None and not self._cfg.dry_run:
+                        candidates_audit = [
+                            {
+                                "external_id": num,
+                                "issue_id": candidates_by_id[num].issue.id,
+                                "is_pull_request": info["is_pull_request"],
+                                "probability": info["probability"],
+                                "linked": info["linked"],
+                            }
+                            for num, info in decision_record["candidates"].items()
+                        ]
+                        GpuLinkResult.objects(commit_id=commit.id, issue_system_id=issue_system.id).update_one(
+                            set__vcs_system_id=vcs_system.id,
+                            set__linked_issue_ids=linked_ids,
+                            set__candidates=candidates_audit,
+                            set__model=self._cfg.clef_model,
+                            set__threshold=self._cfg.threshold,
+                            set__created_at=datetime.now(timezone.utc),
+                            upsert=True,
+                        )
+                    for issue_id in linked_ids:
+                        if issue_id not in seen_issue_ids:
+                            seen_issue_ids.add(issue_id)
+                            all_linked_ids.append(issue_id)
+                if all_linked_ids:
                     if self._cfg.dry_run:
-                        self._log.info("[DRY-RUN] %s -> %s", commit.revision_hash, linked_ids)
+                        self._log.info("[DRY-RUN] %s -> %s", commit.revision_hash, all_linked_ids)
                     else:
-                        Commit.objects(id=commit.id).update_one(set__linked_issue_ids=linked_ids)
-                    total_links += len(linked_ids)
+                        Commit.objects(id=commit.id).update_one(set__linked_issue_ids=all_linked_ids)
+                    total_links += len(all_linked_ids)
                 pct = (idx * 100) // total_commits
                 if pct >= next_progress_pct:
                     self._log.info(
                         "Progress %s: %d/%d commits (%d%%), %d links created",
-                        repo_slug,
+                        target_label,
                         idx,
                         total_commits,
                         pct,
@@ -158,7 +172,7 @@ class GpuLinkSHARK:
 
         if jsonl_path is not None:
             self._log.info("Wrote dry-run decisions to %s", jsonl_path)
-        self._log.info("Finished linking %s: %d total links created", repo_slug, total_links)
+        self._log.info("Finished linking %s: %d total links created", target_label, total_links)
         return total_links
 
     def link_commit(
@@ -300,9 +314,20 @@ class GpuLinkSHARK:
             raise OptimalPathError(f"Expected exactly 1 {label}, found {len(items)}")
         return items[0]
 
-    @staticmethod
-    def _build_candidate_index(project_id: Any, issue_system_id: Any) -> dict[str, CandidateMeta]:
+    @classmethod
+    def _build_candidate_index(
+        cls,
+        project_id: Any,
+        issue_system_id: Any,
+        repo_slug: str | None = None,
+    ) -> dict[str, CandidateMeta]:
         pr_systems = list(PullRequestSystem.objects(project_id=project_id))
+        if repo_slug is not None:
+            pr_systems = [
+                prs
+                for prs in pr_systems
+                if getattr(prs, "url", None) and cls._extract_github_slug(prs.url) == repo_slug
+            ]
         pr_sys_ids = [prs.id for prs in pr_systems]
         prs_by_ext_id: dict[str, PullRequest] = {}
         if pr_sys_ids:
