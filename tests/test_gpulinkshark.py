@@ -44,6 +44,7 @@ def _ensure_test_deps() -> None:
                 "GpuLinkResult",
             ):
                 setattr(mongomodels, name, type(name, (_ModelStub,), {}))
+            mongomodels.GpuLinkCandidate = type("GpuLinkCandidate", (types.SimpleNamespace,), {})
 
             pycoshark.mongomodels = mongomodels
             pycoshark.utils = utils
@@ -412,6 +413,12 @@ class TestGpuLinkSHARK(unittest.TestCase):
         self.assertEqual(self._audit_updated[0][1], "its-1")
         self.assertEqual(self._audit_updated[1][0], "cid-1")
         self.assertEqual(self._audit_updated[1][1], "its-2")
+        audit_1 = self._audit_updated[0][2]
+        self.assertNotIn("set__linked_issue_ids", audit_1)
+        self.assertEqual(
+            [(c.issue_id, c.probability) for c in audit_1["set__candidates"]],
+            [("obj-10", 0.95)],
+        )
 
     def test_dry_run_jsonl_records_accepted_and_rejected_candidates(self) -> None:
         import tempfile

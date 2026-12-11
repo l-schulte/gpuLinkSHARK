@@ -47,25 +47,11 @@
                 },
                 {
                     "type": "ArrayType",
-                    "sub_type": "ObjectIdType",
-                    "logical_type": "RID",
-                    "reference_to": "issue",
-                    "field_name": "linked_issue_ids",
-                    "desc": "Issue IDs linked to this commit."
-                },
-                {
-                    "type": "ArrayType",
                     "sub_type": "StructType",
                     "logical_type": "List",
                     "field_name": "candidates",
-                    "desc": "Evaluated candidate numbers and Clef probabilities.",
+                    "desc": "Issues/PRs referenced by number in the commit message with their Clef probabilities. A candidate is linked to the commit (commit.linked_issue_ids) if its probability is at least threshold.",
                     "fields": [
-                        {
-                            "type": "StringType",
-                            "logical_type": "ID",
-                            "field_name": "external_id",
-                            "desc": "Candidate issue/PR number."
-                        },
                         {
                             "type": "ObjectIdType",
                             "logical_type": "RID",
@@ -74,22 +60,10 @@
                             "desc": "ObjectID of the candidate issue."
                         },
                         {
-                            "type": "BooleanType",
-                            "logical_type": "Boolean",
-                            "field_name": "is_pull_request",
-                            "desc": "Whether the candidate is a pull request."
-                        },
-                        {
                             "type": "FloatType",
                             "logical_type": "Score",
                             "field_name": "probability",
                             "desc": "Clef noul probability."
-                        },
-                        {
-                            "type": "BooleanType",
-                            "logical_type": "Boolean",
-                            "field_name": "linked",
-                            "desc": "Whether probability met the threshold."
                         }
                     ]
                 },

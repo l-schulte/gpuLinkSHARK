@@ -13,6 +13,7 @@ from typing import Any
 from mongoengine import connect
 from pycoshark.mongomodels import (
     Commit,
+    GpuLinkCandidate,
     GpuLinkResult,
     Issue,
     IssueSystem,
@@ -121,18 +122,11 @@ class GpuLinkSHARK:
                         dry_run_records.append(decision_record)
                     if not self._cfg.dry_run:
                         candidates_audit = [
-                            {
-                                "external_id": num,
-                                "issue_id": candidates_by_id[num].issue.id,
-                                "is_pull_request": info["is_pull_request"],
-                                "probability": info["probability"],
-                                "linked": info["linked"],
-                            }
+                            GpuLinkCandidate(issue_id=candidates_by_id[num].issue.id, probability=info["probability"])
                             for num, info in decision_record["candidates"].items()
                         ]
                         GpuLinkResult.objects(commit_id=commit.id, issue_system_id=issue_system.id).update_one(
                             set__vcs_system_id=vcs_system.id,
-                            set__linked_issue_ids=linked_ids,
                             set__candidates=candidates_audit,
                             set__model=self._cfg.clef_model,
                             set__threshold=self._cfg.threshold,
