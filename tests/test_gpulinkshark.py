@@ -294,14 +294,21 @@ class TestGpuLinkSHARK(unittest.TestCase):
         issues: list,
         response_payload: dict[str, object],
         issue_systems: list | None = None,
+        existing_audits: list | None = None,
     ) -> int:
         self._updated: list[tuple[object, object]] = []
         self._audit_updated: list[tuple[object, object, object]] = []
+        self._audit_deleted: list[tuple[object, object]] = []
 
         class _QueryStub(list):
-            def __init__(self, items: list, on_update: object = None) -> None:
+            def __init__(self, items: list, on_update: object = None, on_delete: object = None) -> None:
                 super().__init__(items)
                 self._on_update = on_update
+                self._on_delete = on_delete
+
+            def delete(self) -> int:
+                self._on_delete()  # type: ignore[misc]
+                return 1
 
             def only(self, *args: object) -> _QueryStub:
                 return self
@@ -337,8 +344,9 @@ class TestGpuLinkSHARK(unittest.TestCase):
                 on_update=lambda upd: self._updated.append((kw.get("id"), upd)),
             )
             mock_audit.objects.side_effect = lambda **kw: _QueryStub(
-                [],
+                (existing_audits or []) if "vcs_system_id" in kw else [],
                 on_update=lambda upd: self._audit_updated.append((kw.get("commit_id"), kw.get("issue_system_id"), upd)),
+                on_delete=lambda: self._audit_deleted.append((kw.get("commit_id"), kw.get("issue_system_id"))),
             )
             return GpuLinkSHARK(cfg).run()
 
@@ -369,7 +377,7 @@ class TestGpuLinkSHARK(unittest.TestCase):
 
     def test_multi_issue_system_links_and_audits_per_issue_system(self) -> None:
         cfg = _make_config(dry_run=False)
-        c1 = _FakeObj(id="cid-1", revision_hash="c1", message="Fixes #10 and #20")
+        c1 = _FakeObj(id="cid-1", revision_hash="c1", message="Fixes #10 and #20", linked_issue_ids=[])
         issue_10 = _FakeObj(
             id="obj-10",
             issue_system_id="its-1",
@@ -460,12 +468,47 @@ class TestGpuLinkSHARK(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             jsonl_file = Path(tmpdir) / "decisions.jsonl"
             cfg = _make_config(limit=1, dry_run=False, dry_run_jsonl=str(jsonl_file))
-            commit = _FakeObj(id="cid-1", revision_hash="c1", message="Fixes #10")
+            commit = _FakeObj(id="cid-1", revision_hash="c1", message="Fixes #10", linked_issue_ids=[])
             issue_10 = _FakeObj(id="obj-10", external_id="10", title="Bug", is_pull_request=False, status="open", created_at=None)
             response_payload = {"answers": {"ref_10": {"type": "noul", "noul": 0.95}}}
 
             self._run_with_mock_db(cfg, [commit], [issue_10], response_payload)
             self.assertFalse(jsonl_file.exists())
+
+    def test_rerun_clears_stale_links_and_audits(self) -> None:
+        cfg = _make_config(dry_run=False)
+        # Linked by an earlier run; now Clef rejects #10 and #30 is no longer an existing Issue.
+        c1 = _FakeObj(id="cid-1", revision_hash="c1", message="Fixes #10", linked_issue_ids=["obj-10"])
+        c2 = _FakeObj(id="cid-2", revision_hash="c2", message="Refs #30", linked_issue_ids=["obj-30"])
+        issue_10 = _FakeObj(id="obj-10", external_id="10", title="Bug", is_pull_request=False, status="open", created_at=None)
+        response_payload = {"answers": {"ref_10": {"type": "noul", "noul": 0.1}}}
+        existing = [
+            _FakeObj(commit_id="cid-1", issue_system_id="its-1"),
+            _FakeObj(commit_id="cid-2", issue_system_id="its-1"),
+        ]
+
+        total = self._run_with_mock_db(cfg, [c1, c2], [issue_10], response_payload, existing_audits=existing)
+
+        self.assertEqual(total, 0)
+        self.assertEqual(
+            self._updated,
+            [("cid-1", {"set__linked_issue_ids": []}), ("cid-2", {"set__linked_issue_ids": []})],
+        )
+        self.assertEqual([(c, i) for c, i, _ in self._audit_updated], [("cid-1", "its-1")])
+        self.assertEqual(self._audit_deleted, [("cid-2", "its-1")])
+
+    def test_unchanged_links_are_not_rewritten(self) -> None:
+        cfg = _make_config(dry_run=False)
+        c1 = _FakeObj(id="cid-1", revision_hash="c1", message="Fixes #10", linked_issue_ids=["obj-10"])
+        c2 = _FakeObj(id="cid-2", revision_hash="c2", message="No refs", linked_issue_ids=[])
+        issue_10 = _FakeObj(id="obj-10", external_id="10", title="Bug", is_pull_request=False, status="open", created_at=None)
+        response_payload = {"answers": {"ref_10": {"type": "noul", "noul": 0.95}}}
+
+        total = self._run_with_mock_db(cfg, [c1, c2], [issue_10], response_payload)
+
+        self.assertEqual(total, 1)
+        self.assertEqual(self._updated, [])
+        self.assertEqual(self._audit_deleted, [])
 
     def test_run_saves_linked_issues_and_pull_requests(self) -> None:
         cfg = _make_config(dry_run=False)

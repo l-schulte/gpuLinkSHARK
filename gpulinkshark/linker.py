@@ -97,7 +97,7 @@ class GpuLinkSHARK:
 
         total_links = 0
         commits_qs = Commit.objects(vcs_system_ids=vcs_system.id).only(
-            "id", "revision_hash", "vcs_system_ids", "message", "author_date"
+            "id", "revision_hash", "vcs_system_ids", "message", "author_date", "linked_issue_ids"
         )
         if self._cfg.limit is not None:
             commits_qs = commits_qs.limit(self._cfg.limit)
@@ -107,6 +107,12 @@ class GpuLinkSHARK:
         total_commits = len(commits)
         target_label = ", ".join(slug for _, slug, _ in targets)
         self._log.info("Processing %d commits for %s", total_commits, target_label)
+
+        # Audit documents of earlier runs; removed below when a commit no longer has candidates for an IssueSystem.
+        existing_audits = {
+            (audit.commit_id, audit.issue_system_id)
+            for audit in GpuLinkResult.objects(vcs_system_id=vcs_system.id).only("commit_id", "issue_system_id")
+        }
 
         write_dry_run_jsonl = bool(self._cfg.dry_run and self._cfg.dry_run_jsonl)
         dry_run_records: list[dict[str, Any]] = []
@@ -133,16 +139,20 @@ class GpuLinkSHARK:
                             set__created_at=datetime.now(timezone.utc),
                             upsert=True,
                         )
+                elif not self._cfg.dry_run and (commit.id, issue_system.id) in existing_audits:
+                    GpuLinkResult.objects(commit_id=commit.id, issue_system_id=issue_system.id).delete()
                 for issue_id in linked_ids:
                     if issue_id not in seen_issue_ids:
                         seen_issue_ids.add(issue_id)
                         all_linked_ids.append(issue_id)
-            if all_linked_ids:
-                if self._cfg.dry_run:
+            if self._cfg.dry_run:
+                if all_linked_ids:
                     self._log.info("[DRY-RUN] %s -> %s", commit.revision_hash, all_linked_ids)
-                else:
-                    Commit.objects(id=commit.id).update_one(set__linked_issue_ids=all_linked_ids)
-                total_links += len(all_linked_ids)
+            elif list(commit.linked_issue_ids) != all_linked_ids:
+                # gpuLinkSHARK owns Commit.linked_issue_ids: overwrite (also with []) so links from earlier runs
+                # or other linkers do not survive.
+                Commit.objects(id=commit.id).update_one(set__linked_issue_ids=all_linked_ids)
+            total_links += len(all_linked_ids)
             pct = (idx * 100) // total_commits
             if pct >= next_progress_pct:
                 self._log.info(

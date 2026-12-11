@@ -12,6 +12,11 @@ Any deviation from these assumptions raises an explicit exception rather than fa
 - Commits with $>64$ candidate numbers are automatically chunked into 64-question Clef requests.
 - The Clef `/v1/systemone` endpoint is reachable and returns valid `choice` answers with `probabilities`.
 
+## Output
+
+- `Commit.linked_issue_ids` is overwritten for every processed commit (also with `[]`), so links from earlier runs or other linkers do not survive a rerun.
+- One `GpuLinkResult` per commit and `IssueSystem` with at least one candidate stores each candidate's `issue_id` and Clef `probability`; a candidate is linked if `probability >= threshold`. Results of earlier runs are removed for commits that no longer have candidates.
+
 ## Default Model
 
 By default, `gpuLinkSHARK` uses **`Cloudflare/clef-flash`** (configured in `main.py`, `plugin_packaging/execute.sh`, and `plugin_packaging/info.json`):
