@@ -4,6 +4,13 @@
     "version": "1.0.0",
     "plugin_type": "other",
     "linux_libraries": [],
+    "created_collections": [
+        {
+            "name": "gpu_link_result",
+            "shard_key": [{"issue_system_id": 1}, {"commit_id": 1}],
+            "unique": true
+        }
+    ],
     "slurm": {
         "queue": "gpu",
         "cores_per_job": 2,
