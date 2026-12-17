@@ -1,8 +1,8 @@
 # gpuLinkSHARK
 
-Link commits to GitHub issues and pull requests for smartSHARK with a System One decision model, by default [Clef](https://huggingface.co/Cloudflare/clef-flash).
+Link commits to issues and pull requests for smartSHARK with a System One decision model, by default [Clef](https://huggingface.co/Cloudflare/clef-flash).
 
-gpuLinkSHARK extracts the numbers from each commit message, keeps those that exist as an issue or pull request of the project's GitHub repository, and asks the model for the probability that the number really refers to it. Candidates with a probability of at least `--threshold` are stored in `linked_issue_ids` of the `commit` collection; all candidates are stored with their probabilities in the `gpu_link_result` collection.
+gpuLinkSHARK extracts the numbers from each commit message, keeps those that exist as an issue or pull request in the project's issue systems (`123` matches both the GitHub issue `123` and the JIRA issue `ABC-123`), and asks the model for the probability that the number really refers to it. Candidates with a probability of at least `--threshold` are stored in `linked_issue_ids` of the `commit` collection; all candidates are stored with their probabilities in the `gpu_link_result` collection.
 
 ## Requirements
 - Python 3.10+ with the dependencies from `pyproject.toml` (including pycoSHARK >= 2.1.0)
@@ -58,9 +58,9 @@ The job builds `gpulinkshark.sif` in `/shared/$USER/gpulinkshark_slurm` only if 
 
 `linked_issue_ids` is overwritten for every processed commit, also with an empty list, so links from earlier runs or other plugins (e.g. linkSHARK) are lost. The `gpu_link_result` document of a commit is replaced as well, and deleted if the commit no longer has candidates.
 
-issueSHARK creates a new issue system on every run. gpuLinkSHARK uses the latest one of each GitHub repository; a project may have several repositories. `gpu_link_result` documents of older issue systems are kept.
+issueSHARK creates a new issue system on every run. gpuLinkSHARK uses the latest one of each URL; a project may have several, e.g. GitHub and JIRA. Their candidates are sent to the model in one request per commit, so that it can tell `123` and `ABC-123` apart. `gpu_link_result` documents of older issue systems are kept.
 
-Data that does not match the expectations raises an error instead of being skipped: the project must have exactly one VCS system, all its issue systems must be on GitHub, every commit needs a message, and issue numbers must be unique within an issue system.
+Data that does not match the expectations raises an error instead of being skipped: the project must have exactly one VCS system, which must be on GitHub, every commit needs a message, every issue system needs a `type` (`github`, `jira` or `bugzilla`, set by issueSHARK since 3.0.1), and issue IDs must end with a number and be unique within the project's issue systems.
 
 ## License
 gpuLinkSHARK is licensed under the Apache License 2.0 (`LICENSE`).
