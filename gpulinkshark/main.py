@@ -7,7 +7,7 @@ from importlib.metadata import PackageNotFoundError, version
 
 from pycoshark.utils import get_base_argparser
 
-from gpulinkshark.config import Config
+from gpulinkshark.config import DEFAULT_MODEL, Config
 from gpulinkshark.linker import GpuLinkSHARK
 from gpulinkshark.slurm import (
     SlurmConfig,
@@ -25,17 +25,18 @@ def _package_version() -> str:
 
 
 def main() -> None:
-    parser = get_base_argparser("Link commits to GitHub Issues/PRs using Cloudflare Clef.", _package_version())
+    parser = get_base_argparser("Link commits to GitHub Issues/PRs with a System One decision model.", _package_version())
     parser.add_argument("-n", "--project-name", required=True, help="Name of the SmartSHARK project.")
     parser.add_argument(
-        "--clef-url",
+        "--endpoint-url",
         default="http://localhost:30000/v1/systemone",
-        help="Clef /v1/systemone endpoint URL.",
+        help="/v1/systemone endpoint URL.",
     )
     parser.add_argument(
-        "--clef-model",
-        default="Cloudflare/clef-flash",
-        help="Model identifier sent to /v1/systemone.",
+        "--model",
+        default=DEFAULT_MODEL,
+        help="Model as <name>@<Hugging Face commit> (default: %(default)s). "
+        "The commit is required with --push-to-slurm.",
     )
     parser.add_argument(
         "--threshold",
@@ -47,13 +48,13 @@ def main() -> None:
         "--request-timeout-s",
         type=float,
         default=30.0,
-        help="HTTP timeout in seconds for Clef requests.",
+        help="HTTP timeout in seconds for model requests.",
     )
     parser.add_argument(
-        "--wait-for-clef-s",
+        "--wait-for-server-s",
         type=float,
         default=0.0,
-        help="Seconds to wait for Clef /health before starting (0 = do not wait).",
+        help="Seconds to wait for the model server's /health before starting (0 = do not wait).",
     )
     parser.add_argument(
         "--limit",
@@ -69,7 +70,7 @@ def main() -> None:
     parser.add_argument(
         "--dry-run-jsonl",
         default=None,
-        help="Optional JSONL path to record per-commit Clef decisions.",
+        help="Optional JSONL path to record per-commit model decisions.",
     )
     parser.add_argument(
         "--log-level",
@@ -99,7 +100,6 @@ def main() -> None:
         default="/shared/%u/slurm_logs",
         help="Directory for Slurm stdout/stderr logs (default: /shared/%%u/slurm_logs).",
     )
-    parser.add_argument("--slurm-clef-port", type=int, default=30000, help="Local Clef port on the GPU node.")
     parser.add_argument(
         "--slurm-rebuild",
         action="store_true",
@@ -130,7 +130,6 @@ def main() -> None:
             sbatch_bin=args.slurm_sbatch_bin,
             ssh_host=args.slurm_ssh_host,
             log_dir=args.slurm_log_dir,
-            clef_port=args.slurm_clef_port,
             rebuild_sif=args.slurm_rebuild,
             follow=not args.no_slurm_follow,
         )

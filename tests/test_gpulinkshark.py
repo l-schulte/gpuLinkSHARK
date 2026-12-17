@@ -55,8 +55,8 @@ def _ensure_test_deps() -> None:
 
 _ensure_test_deps()
 
-from gpulinkshark.clef_client import ClefProtocolError, ClefRequestError, SystemOneClient  # noqa: E402
-from gpulinkshark.config import Config  # noqa: E402
+from gpulinkshark.systemone_client import SystemOneClient, SystemOneProtocolError, SystemOneRequestError  # noqa: E402
+from gpulinkshark.config import DEFAULT_MODEL, Config  # noqa: E402
 from gpulinkshark.linker import CandidateMeta, GpuLinkSHARK, OptimalPathError  # noqa: E402
 from gpulinkshark.slurm import (  # noqa: E402
     SlurmConfig,
@@ -101,8 +101,8 @@ def _make_config(**overrides: object) -> Config:
         "db_authentication": "admin",
         "ssl_enabled": False,
         "project_name": "demo",
-        "clef_url": "http://localhost:30000/v1/systemone",
-        "clef_model": "Cloudflare/clef-flash",
+        "endpoint_url": "http://localhost:30000/v1/systemone",
+        "model": DEFAULT_MODEL,
         "threshold": 0.7,
         "request_timeout_s": 10.0,
         "log_level": "INFO",
@@ -122,7 +122,7 @@ class TestGpuLinkSHARK(unittest.TestCase):
         nums = GpuLinkSHARK.extract_candidate_numbers(msg)
         self.assertEqual(nums, ["108", "42", "77", "99"])
 
-    def test_link_commit_optimal_path_filters_by_clef_probabilities(self) -> None:
+    def test_link_commit_optimal_path_filters_by_model_probabilities(self) -> None:
         cfg = _make_config(threshold=0.7)
         response_payload = {
             "model": "Cloudflare/clef-flash",
@@ -204,16 +204,23 @@ class TestGpuLinkSHARK(unittest.TestCase):
         with self.assertRaises(OptimalPathError):
             GpuLinkSHARK._extract_github_slug("https://issues.apache.org/jira")
 
-    def test_clef_client_raises_on_malformed_response(self) -> None:
+    def test_uses_latest_issue_system_per_repository(self) -> None:
+        old = _FakeObj(id="its-1", url="https://api.github.com/repos/octo/a/issues", collection_date=datetime(2026, 1, 1))
+        new = _FakeObj(id="its-2", url="https://api.github.com/repos/octo/a/issues", collection_date=datetime(2026, 2, 1))
+        other = _FakeObj(id="its-3", url="https://api.github.com/repos/octo/b/issues", collection_date=datetime(2025, 1, 1))
+        for systems in ([old, new, other], [new, old, other]):
+            self.assertEqual(GpuLinkSHARK._latest_issue_systems(systems), {"octo/a": new, "octo/b": other})
+
+    def test_systemone_client_raises_on_malformed_response(self) -> None:
         client = SystemOneClient("http://localhost:30000/v1/systemone", "Cloudflare/clef-flash")
         questions = {"ref_1": {"type": "noul", "instructions": "test"}}
         bad_payload = {"answers": {"ref_1": {"type": "choice", "choice": "yes"}}}
         with patch("urllib.request.urlopen", return_value=_FakeHTTPResponse(bad_payload)):
-            with self.assertRaises(ClefProtocolError):
+            with self.assertRaises(SystemOneProtocolError):
                 client.decide_nouls({"commit_message": "x"}, questions)
         out_of_range = {"answers": {"ref_1": {"type": "noul", "noul": 1.5}}}
         with patch("urllib.request.urlopen", return_value=_FakeHTTPResponse(out_of_range)):
-            with self.assertRaises(ClefProtocolError):
+            with self.assertRaises(SystemOneProtocolError):
                 client.decide_nouls({"commit_message": "x"}, questions)
 
     def test_render_sbatch_script_targets_remote_db_and_starts_sglang(self) -> None:
@@ -223,7 +230,7 @@ class TestGpuLinkSHARK(unittest.TestCase):
             limit=10,
             dry_run=True,
         )
-        slurm = SlurmConfig(partition="gpu", gres="gpu:1", constraint="nvidiagpu&gpumem.24gib", clef_port=30001)
+        slurm = SlurmConfig(partition="gpu", gres="gpu:1", constraint="nvidiagpu&gpumem.24gib")
         script = render_sbatch_script(cfg, slurm)
         self.assertIn("#SBATCH --partition=gpu", script)
         self.assertIn("#SBATCH --chdir=/tmp", script)
@@ -232,7 +239,7 @@ class TestGpuLinkSHARK(unittest.TestCase):
         self.assertIn("#SBATCH --output=/shared/%u/slurm_logs/%x_%j.out", script)
         self.assertIn('export HF_HOME="/shared/$USER/hf_cache"', script)
         self.assertIn('export APPTAINER_CONFIGDIR="/shared/$USER/.apptainer"', script)
-        self.assertIn('export APPTAINER_TMPDIR="/local/$USER/apptainer_tmp"', script)
+        self.assertIn('export APPTAINER_TMPDIR="/local/$USER/apptainer_tmp_$SLURM_JOB_ID"', script)
         self.assertIn("--db-hostname db.example.org", script)
         self.assertIn('apptainer exec --nv --bind "/shared/$USER:/shared/$USER" "$SGLANG_SIF" sglang serve', script)
         self.assertIn("--mem-fraction-static 0.88", script)
@@ -240,12 +247,29 @@ class TestGpuLinkSHARK(unittest.TestCase):
         self.assertIn('GPULINK_DIR="/shared/$USER/gpulinkshark_slurm"', script)
         self.assertIn('[ -f "$GPULINK_SIF" ] || (cd "$GPULINK_DIR" && apptainer build "$GPULINK_SIF" "$GPULINK_DIR/gpuLinkSHARK.def")', script)
         self.assertIn('apptainer exec --bind "/shared/$USER:/shared/$USER" "$GPULINK_SIF" python3 -m gpulinkshark.main', script)
-        self.assertIn("http://127.0.0.1:30001/v1/systemone", script)
+        self.assertIn("SERVER_PORT=$((20000 + SLURM_JOB_ID % 10000))", script)
+        self.assertIn('--port "$SERVER_PORT"', script)
+        self.assertIn('--endpoint-url "http://127.0.0.1:$SERVER_PORT/v1/systemone"', script)
         self.assertIn(
-            '--wait-for-clef-s 600 --limit 10 --dry-run --dry-run-jsonl "/shared/$USER/slurm_logs/gpulinkshark-bhima_dry_run.jsonl"',
+            '--wait-for-server-s 1200 --limit 10 --dry-run --dry-run-jsonl "/shared/$USER/slurm_logs/gpulinkshark-bhima_dry_run.jsonl"',
             script,
         )
         self.assertNotIn("python3 - <<", script)
+
+    def test_model_revision_is_pinned_and_required(self) -> None:
+        from pathlib import Path
+
+        info_json = Path(__file__).resolve().parent.parent / "plugin_packaging" / "info.json"
+        arguments = json.loads(info_json.read_text(encoding="utf-8"))["arguments"]
+        self.assertEqual([a["default"] for a in arguments if a["name"] == "model"], [DEFAULT_MODEL])
+
+        slurm = SlurmConfig(partition="gpu")
+        script = render_sbatch_script(_make_config(db_host="db.example.org", model="org/model@abc"), slurm)
+        self.assertIn("--model-path org/model ", script)
+        self.assertIn("--revision abc ", script)
+        self.assertIn("--model org/model@abc ", script)
+        with self.assertRaises(ValueError):
+            render_sbatch_script(_make_config(db_host="db.example.org", model="org/model"), slurm)
 
     def test_slurm_config_rejects_invalid_poll_interval(self) -> None:
         with self.assertRaises(ValueError):
@@ -477,7 +501,7 @@ class TestGpuLinkSHARK(unittest.TestCase):
 
     def test_rerun_clears_stale_links_and_audits(self) -> None:
         cfg = _make_config(dry_run=False)
-        # Linked by an earlier run; now Clef rejects #10 and #30 is no longer an existing Issue.
+        # Linked by an earlier run; now the model rejects #10 and #30 is no longer an existing Issue.
         c1 = _FakeObj(id="cid-1", revision_hash="c1", message="Fixes #10", linked_issue_ids=["obj-10"])
         c2 = _FakeObj(id="cid-2", revision_hash="c2", message="Refs #30", linked_issue_ids=["obj-30"])
         issue_10 = _FakeObj(id="obj-10", external_id="10", title="Bug", is_pull_request=False, status="open", created_at=None)
@@ -540,7 +564,7 @@ class TestGpuLinkSHARK(unittest.TestCase):
             patch("urllib.request.urlopen", side_effect=TimeoutError("still starting")),
             patch("time.sleep", return_value=None),
         ):
-            with self.assertRaises(ClefRequestError):
+            with self.assertRaises(SystemOneRequestError):
                 client.wait_until_ready(timeout_s=0.05, poll_interval_s=0.0)
 
     def test_render_sbatch_script_rejects_loopback_db_host(self) -> None:

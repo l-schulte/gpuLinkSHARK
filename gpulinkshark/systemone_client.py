@@ -1,4 +1,4 @@
-"""HTTP client for Cloudflare Clef (/v1/systemone)."""
+"""HTTP client for System One decision models (/v1/systemone)."""
 
 from __future__ import annotations
 
@@ -11,12 +11,12 @@ import urllib.request
 from typing import Any
 
 
-class ClefRequestError(RuntimeError):
-    """Raised when the Clef HTTP request fails."""
+class SystemOneRequestError(RuntimeError):
+    """Raised when the HTTP request fails."""
 
 
-class ClefProtocolError(ValueError):
-    """Raised when the Clef response violates the expected /v1/systemone schema."""
+class SystemOneProtocolError(ValueError):
+    """Raised when the response violates the expected /v1/systemone schema."""
 
 
 class SystemOneClient:
@@ -33,7 +33,7 @@ class SystemOneClient:
         return urllib.parse.urlunsplit((parts.scheme, parts.netloc, "/health", "", ""))
 
     def wait_until_ready(self, timeout_s: float = 180.0, poll_interval_s: float = 2.0) -> None:
-        """Poll the Clef /health endpoint until it returns HTTP 200 or raise ClefRequestError."""
+        """Poll the /health endpoint until it returns HTTP 200 or raise SystemOneRequestError."""
         url = self.health_url()
         deadline = time.monotonic() + timeout_s
         last_error: Exception | None = None
@@ -47,7 +47,7 @@ class SystemOneClient:
                 last_error = exc
             time.sleep(poll_interval_s)
 
-        raise ClefRequestError(f"Clef server not ready at {url} within {timeout_s:.0f}s: {last_error}")
+        raise SystemOneRequestError(f"Model server not ready at {url} within {timeout_s:.0f}s: {last_error}")
 
     def decide_nouls(
         self,
@@ -76,35 +76,35 @@ class SystemOneClient:
         try:
             with urllib.request.urlopen(request, timeout=self._timeout_s) as response:
                 if response.status != 200:
-                    raise ClefRequestError(f"Unexpected HTTP status {response.status} from {self._endpoint_url}")
+                    raise SystemOneRequestError(f"Unexpected HTTP status {response.status} from {self._endpoint_url}")
                 raw_body = response.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")
-            raise ClefRequestError(f"Clef HTTP {exc.code}: {body}") from exc
+            raise SystemOneRequestError(f"Model server HTTP {exc.code}: {body}") from exc
         except urllib.error.URLError as exc:
-            raise ClefRequestError(f"Failed to reach Clef endpoint {self._endpoint_url}: {exc.reason}") from exc
+            raise SystemOneRequestError(f"Failed to reach endpoint {self._endpoint_url}: {exc.reason}") from exc
 
         try:
             data = json.loads(raw_body)
         except json.JSONDecodeError as exc:
-            raise ClefProtocolError(f"Clef returned invalid JSON: {exc}") from exc
+            raise SystemOneProtocolError(f"Model server returned invalid JSON: {exc}") from exc
 
         if not isinstance(data, dict) or not isinstance(data.get("answers"), dict):
-            raise ClefProtocolError(f"Clef response missing 'answers' object: {data!r}")
+            raise SystemOneProtocolError(f"Model response missing 'answers' object: {data!r}")
 
         answers_raw: dict[str, Any] = data["answers"]
         parsed: dict[str, float] = {}
 
         for key in questions:
             if key not in answers_raw:
-                raise ClefProtocolError(f"Clef response missing answer for question {key!r}")
+                raise SystemOneProtocolError(f"Model response missing answer for question {key!r}")
             ans = answers_raw[key]
             if not isinstance(ans, dict) or ans.get("type") != "noul":
-                raise ClefProtocolError(f"Expected 'noul' answer for {key!r}, got: {ans!r}")
+                raise SystemOneProtocolError(f"Expected 'noul' answer for {key!r}, got: {ans!r}")
 
             prob = ans.get("noul")
             if isinstance(prob, bool) or not isinstance(prob, (int, float)) or not 0.0 <= float(prob) <= 1.0:
-                raise ClefProtocolError(f"Invalid 'noul' probability {prob!r} for {key!r}")
+                raise SystemOneProtocolError(f"Invalid 'noul' probability {prob!r} for {key!r}")
 
             parsed[key] = float(prob)
 

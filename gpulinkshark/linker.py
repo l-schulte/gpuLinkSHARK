@@ -1,4 +1,4 @@
-"""Core optimal-path issue/PR linking logic using Cloudflare Clef."""
+"""Core optimal-path issue/PR linking logic with a System One decision model."""
 
 from __future__ import annotations
 
@@ -22,10 +22,10 @@ from pycoshark.mongomodels import (
 )
 from pycoshark.utils import create_mongodb_uri_string
 
-from gpulinkshark.clef_client import SystemOneClient
 from gpulinkshark.config import Config
+from gpulinkshark.systemone_client import SystemOneClient
 
-MAX_CLEF_QUESTIONS = 64
+MAX_QUESTIONS = 64
 
 _MD_STRIP_RE = re.compile(r"```[\s\S]*?```|`[^`\n]+`|<!--[\s\S]*?-->", re.MULTILINE)
 _GH_SLUG_RE = re.compile(r"github\.com/(?:repos/)?(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)", re.IGNORECASE)
@@ -55,22 +55,22 @@ class CandidateMeta:
 
 
 class GpuLinkSHARK:
-    """Links commits to same-repository GitHub Issues/PRs via Clef."""
+    """Links commits to same-repository GitHub Issues/PRs via a System One decision model."""
 
     def __init__(self, cfg: Config, client: SystemOneClient | None = None) -> None:
         self._cfg = cfg
         self._client = client or SystemOneClient(
-            endpoint_url=cfg.clef_url,
-            model=cfg.clef_model,
+            endpoint_url=cfg.endpoint_url,
+            model=cfg.model_name,
             timeout_s=cfg.request_timeout_s,
         )
         self._log = logging.getLogger("gpulinkshark")
 
     def run(self) -> int:
         """Execute linking for the configured project and return total links created."""
-        if self._cfg.wait_for_clef_s > 0.0:
-            self._log.info("Waiting up to %.0fs for Clef at %s", self._cfg.wait_for_clef_s, self._client.health_url())
-            self._client.wait_until_ready(timeout_s=self._cfg.wait_for_clef_s)
+        if self._cfg.wait_for_server_s > 0.0:
+            self._log.info("Waiting up to %.0fs for the model server at %s", self._cfg.wait_for_server_s, self._client.health_url())
+            self._client.wait_until_ready(timeout_s=self._cfg.wait_for_server_s)
 
         uri = create_mongodb_uri_string(
             self._cfg.db_user,
@@ -101,7 +101,7 @@ class GpuLinkSHARK:
         if self._cfg.limit is not None:
             commits_qs = commits_qs.limit(self._cfg.limit)
 
-        # Materialize lightweight commit tuples so long-running Clef HTTP calls cannot hit MongoDB's cursor timeout.
+        # Materialize lightweight commit tuples so long-running model HTTP calls cannot hit MongoDB's cursor timeout.
         commits = list(commits_qs)
         total_commits = len(commits)
         target_label = ", ".join(slug for _, slug, _ in targets)
@@ -133,7 +133,7 @@ class GpuLinkSHARK:
                         GpuLinkResult.objects(commit_id=commit.id, issue_system_id=issue_system.id).update_one(
                             set__vcs_system_id=vcs_system.id,
                             set__candidates=candidates_audit,
-                            set__model=self._cfg.clef_model,
+                            set__model=self._cfg.model,
                             set__threshold=self._cfg.threshold,
                             set__created_at=datetime.now(timezone.utc),
                             upsert=True,
@@ -180,7 +180,7 @@ class GpuLinkSHARK:
         repo_slug: str,
         candidates_by_id: dict[str, CandidateMeta],
     ) -> list[Any]:
-        """Evaluate candidate numbers in a single commit message using Clef."""
+        """Evaluate candidate numbers in a single commit message with the model."""
         linked_ids, _ = self.evaluate_commit(commit, repo_slug, candidates_by_id)
         return linked_ids
 
@@ -209,8 +209,8 @@ class GpuLinkSHARK:
         )
 
         answers: dict[str, float] = {}
-        for start in range(0, len(candidate_nums), MAX_CLEF_QUESTIONS):
-            chunk = candidate_nums[start : start + MAX_CLEF_QUESTIONS]
+        for start in range(0, len(candidate_nums), MAX_QUESTIONS):
+            chunk = candidate_nums[start : start + MAX_QUESTIONS]
             questions = {
                 f"ref_{num}": {
                     "type": "noul",

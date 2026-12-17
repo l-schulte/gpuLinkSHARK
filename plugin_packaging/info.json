@@ -19,7 +19,7 @@
         "gres": "gpu:1",
         "constraint": "nvidiagpu&gpumem.24gib"
     },
-    "description": "Links commits to same-repository GitHub Issues/PRs using Cloudflare Clef on a GPU node.",
+    "description": "Links commits to same-repository GitHub Issues/PRs with a System One decision model on a GPU node.",
     "requires": [
         {
             "name": "vcsSHARK",
@@ -112,25 +112,17 @@
             "description": "name of the SmartSHARK project"
         },
         {
-            "name": "clef_url",
-            "required": false,
+            "name": "model",
+            "required": true,
             "position": 11,
             "type": "execute",
-            "default": "http://127.0.0.1:30000/v1/systemone",
-            "description": "Clef /v1/systemone endpoint URL (default http://127.0.0.1:30000/v1/systemone)"
-        },
-        {
-            "name": "clef_model",
-            "required": false,
-            "position": 12,
-            "type": "execute",
-            "default": "Cloudflare/clef-flash",
-            "description": "Clef model identifier (default Cloudflare/clef-flash)"
+            "default": "Cloudflare/clef-flash@22b75507981345858dd152fbd9a6f8c0c4068b0a",
+            "description": "model as <name>@<Hugging Face commit>"
         },
         {
             "name": "threshold",
             "required": false,
-            "position": 13,
+            "position": 12,
             "type": "execute",
             "default": "0.7",
             "description": "linking probability threshold (default 0.7)"

@@ -11,20 +11,27 @@ DB_AUTH="${7:-}"
 SSL_ENABLED="${8:-}"
 LOG_LEVEL="${9:-INFO}"
 PROJECT_NAME="${10:?project_name is required}"
-CLEF_URL="${11:-http://127.0.0.1:30000/v1/systemone}"
-CLEF_MODEL="${12:-Cloudflare/clef-flash}"
-THRESHOLD="${13:-0.7}"
+: "${SLURM_JOB_ID:?execute.sh must run in a SLURM job}"
+MODEL="${11:?model is required}"
+THRESHOLD="${12:-0.7}"
 
 if [ "$LOG_LEVEL" = "None" ] || [ -z "$LOG_LEVEL" ]; then LOG_LEVEL="INFO"; fi
-if [ "$CLEF_URL" = "None" ] || [ -z "$CLEF_URL" ]; then CLEF_URL="http://127.0.0.1:30000/v1/systemone"; fi
-if [ "$CLEF_MODEL" = "None" ] || [ -z "$CLEF_MODEL" ]; then CLEF_MODEL="Cloudflare/clef-flash"; fi
+if [[ "$MODEL" != ?*@?* ]]; then
+    echo "ERROR: model must be given as <name>@<Hugging Face commit>, got: $MODEL" >&2
+    exit 1
+fi
 if [ "$THRESHOLD" = "None" ] || [ -z "$THRESHOLD" ]; then THRESHOLD="0.7"; fi
+
+if [ -n "${PYCOSHARK_DEV:-}" ] && [ ! -d "$PYCOSHARK_DEV" ]; then
+    echo "ERROR: PYCOSHARK_DEV directory does not exist: $PYCOSHARK_DEV" >&2
+    exit 1
+fi
 
 export HF_HOME="/shared/$USER/hf_cache"
 [ -f "/shared/$USER/.hf_token" ] && export HF_TOKEN="$(cat "/shared/$USER/.hf_token")"
 export APPTAINER_CONFIGDIR="/shared/$USER/.apptainer"
-export APPTAINER_TMPDIR="/local/$USER/apptainer_tmp"
-export APPTAINER_CACHEDIR="/local/$USER/apptainer_cache"
+export APPTAINER_TMPDIR="/local/$USER/apptainer_tmp_$SLURM_JOB_ID"
+export APPTAINER_CACHEDIR="/local/$USER/apptainer_cache_$SLURM_JOB_ID"
 SGLANG_SIF="/shared/$USER/containers/sglang-clef.sif"
 GPULINK_SIF="$PLUGIN_PATH/gpulinkshark.sif"
 mkdir -p "$HF_HOME" "$APPTAINER_CONFIGDIR" "$APPTAINER_TMPDIR" "$APPTAINER_CACHEDIR" "/shared/$USER/containers"
@@ -32,10 +39,18 @@ mkdir -p "$HF_HOME" "$APPTAINER_CONFIGDIR" "$APPTAINER_TMPDIR" "$APPTAINER_CACHE
 [ -f "$SGLANG_SIF" ] || apptainer pull "$SGLANG_SIF" docker://lmsysorg/sglang:dev-clef
 [ -f "$GPULINK_SIF" ] || apptainer build "$GPULINK_SIF" "$PLUGIN_PATH/gpuLinkSHARK.def"
 
+# One port per job, so that jobs on the same node do not use each other's model server.
+SERVER_PORT=$((20000 + SLURM_JOB_ID % 10000))
+if (exec 3<>"/dev/tcp/127.0.0.1/$SERVER_PORT") 2>/dev/null; then
+    echo "ERROR: port $SERVER_PORT is already in use on $(hostname)" >&2
+    exit 1
+fi
+
 apptainer exec --nv --bind "/shared/$USER:/shared/$USER" "$SGLANG_SIF" sglang serve \
-    --model-path "$CLEF_MODEL" \
+    --model-path "${MODEL%%@*}" \
+    --revision "${MODEL#*@}" \
     --host 127.0.0.1 \
-    --port 30000 \
+    --port "$SERVER_PORT" \
     --mem-fraction-static 0.88 \
     --max-running-requests 8 &
 SGLANG_PID=$!
@@ -52,10 +67,10 @@ GPULINK_ARGS=(
     --db-port "$DB_PORT"
     --log-level "$LOG_LEVEL"
     --project-name "$PROJECT_NAME"
-    --clef-url "$CLEF_URL"
-    --clef-model "$CLEF_MODEL"
+    --endpoint-url "http://127.0.0.1:$SERVER_PORT/v1/systemone"
+    --model "$MODEL"
     --threshold "$THRESHOLD"
-    --wait-for-clef-s 600
+    --wait-for-server-s 1200
 )
 if [ -n "$DB_USER" ] && [ "$DB_USER" != "None" ]; then
     GPULINK_ARGS+=(--db-user "$DB_USER")
@@ -70,4 +85,9 @@ if [ -n "$SSL_ENABLED" ] && [ "$SSL_ENABLED" != "None" ]; then
     GPULINK_ARGS+=(--ssl)
 fi
 
-apptainer exec --bind "/shared/$USER:/shared/$USER" "$GPULINK_SIF" python3 -m gpulinkshark.main "${GPULINK_ARGS[@]}"
+APPTAINER_ARGS=(--bind "/shared/$USER:/shared/$USER")
+if [ -n "${PYCOSHARK_DEV:-}" ]; then
+    APPTAINER_ARGS+=(--bind "$PYCOSHARK_DEV:/pycoSHARK:ro" --env PYTHONPATH=/pycoSHARK)
+fi
+
+apptainer exec "${APPTAINER_ARGS[@]}" "$GPULINK_SIF" python3 -m gpulinkshark.main "${GPULINK_ARGS[@]}"

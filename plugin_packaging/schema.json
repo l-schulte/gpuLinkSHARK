@@ -50,7 +50,7 @@
                     "sub_type": "StructType",
                     "logical_type": "List",
                     "field_name": "candidates",
-                    "desc": "Issues/PRs referenced by number in the commit message with their Clef probabilities. A candidate is linked to the commit (commit.linked_issue_ids) if its probability is at least threshold.",
+                    "desc": "Issues/PRs referenced by number in the commit message with their model probabilities. A candidate is linked to the commit (commit.linked_issue_ids) if its probability is at least threshold.",
                     "fields": [
                         {
                             "type": "ObjectIdType",
@@ -63,7 +63,7 @@
                             "type": "FloatType",
                             "logical_type": "Score",
                             "field_name": "probability",
-                            "desc": "Clef noul probability."
+                            "desc": "Model probability that the number refers to the issue."
                         }
                     ]
                 },
@@ -71,7 +71,7 @@
                     "type": "StringType",
                     "logical_type": "Name",
                     "field_name": "model",
-                    "desc": "Clef model identifier used."
+                    "desc": "Model identifier used."
                 },
                 {
                     "type": "FloatType",

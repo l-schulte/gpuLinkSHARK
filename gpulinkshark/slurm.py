@@ -36,7 +36,6 @@ class SlurmConfig:
     sbatch_bin: str = "sbatch"
     ssh_host: str | None = None
     log_dir: str = "/shared/%u/slurm_logs"
-    clef_port: int = 30000
     rebuild_sif: bool = False
     follow: bool = True
     poll_interval_s: float = 5.0
@@ -52,21 +51,20 @@ class SlurmConfig:
             raise ValueError("slurm mem must not be empty")
         if self.cpus_per_task <= 0:
             raise ValueError(f"cpus_per_task must be > 0, got: {self.cpus_per_task}")
-        if not 1 <= self.clef_port <= 65535:
-            raise ValueError(f"clef_port must be in 1..65535, got: {self.clef_port}")
         if self.poll_interval_s <= 0.0:
             raise ValueError(f"poll_interval_s must be > 0, got: {self.poll_interval_s}")
 
 
 def render_sbatch_script(cfg: Config, slurm: SlurmConfig) -> str:
-    """Render an sbatch script that starts Clef on the GPU node and runs gpuLinkSHARK."""
+    """Render an sbatch script that starts the model server on the GPU node and runs gpuLinkSHARK."""
     if cfg.db_host in ("localhost", "127.0.0.1", "::1", ""):
         raise ValueError(
             f"db_hostname must be reachable from the Slurm node (not loopback), "
             f"got {cfg.db_host!r}"
         )
+    if not cfg.model_revision:
+        raise ValueError(f"model must be given as <name>@<Hugging Face commit>, got {cfg.model!r}")
 
-    clef_url = f"http://127.0.0.1:{slurm.clef_port}/v1/systemone"
     ssl_flag = " --ssl" if cfg.ssl_enabled else ""
     limit_flag = f" --limit {cfg.limit}" if cfg.limit is not None else ""
     dry_run_flag = " --dry-run" if cfg.dry_run else ""
@@ -99,8 +97,8 @@ set -euo pipefail
 export HF_HOME="/shared/$USER/hf_cache"
 [ -f "/shared/$USER/.hf_token" ] && export HF_TOKEN="$(cat "/shared/$USER/.hf_token")"
 export APPTAINER_CONFIGDIR="/shared/$USER/.apptainer"
-export APPTAINER_TMPDIR="/local/$USER/apptainer_tmp"
-export APPTAINER_CACHEDIR="/local/$USER/apptainer_cache"
+export APPTAINER_TMPDIR="/local/$USER/apptainer_tmp_$SLURM_JOB_ID"
+export APPTAINER_CACHEDIR="/local/$USER/apptainer_cache_$SLURM_JOB_ID"
 SGLANG_SIF="/shared/$USER/containers/sglang-clef.sif"
 GPULINK_DIR="/shared/$USER/gpulinkshark_slurm"
 GPULINK_SIF="$GPULINK_DIR/gpulinkshark.sif"
@@ -109,10 +107,18 @@ mkdir -p "$HF_HOME" "$APPTAINER_CONFIGDIR" "$APPTAINER_TMPDIR" "$APPTAINER_CACHE
 [ -f "$SGLANG_SIF" ] || apptainer pull "$SGLANG_SIF" docker://lmsysorg/sglang:dev-clef
 {build_cmd}
 
+# One port per job, so that jobs on the same node do not use each other's model server.
+SERVER_PORT=$((20000 + SLURM_JOB_ID % 10000))
+if (exec 3<>"/dev/tcp/127.0.0.1/$SERVER_PORT") 2>/dev/null; then
+    echo "ERROR: port $SERVER_PORT is already in use on $(hostname)" >&2
+    exit 1
+fi
+
 apptainer exec --nv --bind "/shared/$USER:/shared/$USER" "$SGLANG_SIF" sglang serve \\
-    --model-path {shlex.quote(cfg.clef_model)} \\
+    --model-path {shlex.quote(cfg.model_name)} \\
+    --revision {shlex.quote(cfg.model_revision)} \\
     --host 127.0.0.1 \\
-    --port {slurm.clef_port} \\
+    --port "$SERVER_PORT" \\
     --mem-fraction-static 0.88 \\
     --max-running-requests 8 &
 SGLANG_PID=$!
@@ -132,11 +138,11 @@ apptainer exec --bind "/shared/$USER:/shared/$USER" "$GPULINK_SIF" python3 -m gp
     --db-authentication {shlex.quote(cfg.db_authentication)}{ssl_flag} \\
     --log-level {shlex.quote(cfg.log_level)} \\
     --project-name {shlex.quote(cfg.project_name)} \\
-    --clef-url {shlex.quote(clef_url)} \\
-    --clef-model {shlex.quote(cfg.clef_model)} \\
+    --endpoint-url "http://127.0.0.1:$SERVER_PORT/v1/systemone" \\
+    --model {shlex.quote(cfg.model)} \\
     --threshold {cfg.threshold} \\
     --request-timeout-s {cfg.request_timeout_s} \\
-    --wait-for-clef-s 600{limit_flag}{dry_run_flag}{jsonl_flag}
+    --wait-for-server-s 1200{limit_flag}{dry_run_flag}{jsonl_flag}
 """
 
 
