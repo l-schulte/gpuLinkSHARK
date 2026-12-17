@@ -234,7 +234,7 @@ class GpuLinkSHARK:
             candidate_decisions[num] = {
                 "title": meta.title,
                 "is_pull_request": meta.is_pull_request,
-                "probability": round(prob, 6),
+                "probability": prob,
                 "linked": linked,
             }
 
