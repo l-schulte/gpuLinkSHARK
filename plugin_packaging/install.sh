@@ -5,7 +5,9 @@ PLUGIN_PATH="${1:?plugin_path is required}"
 cd "$PLUGIN_PATH"
 
 export APPTAINER_CONFIGDIR="/shared/$USER/.apptainer"
-mkdir -p "$APPTAINER_CONFIGDIR" "/shared/$USER/containers"
+export APPTAINER_TMPDIR="/local/$USER/apptainer_tmp"
+export APPTAINER_CACHEDIR="/local/$USER/apptainer_cache"
+mkdir -p "$APPTAINER_CONFIGDIR" "$APPTAINER_TMPDIR" "$APPTAINER_CACHEDIR" "/shared/$USER/containers"
 
 SGLANG_SIF="/shared/$USER/containers/sglang-clef.sif"
 GPULINK_SIF="$PLUGIN_PATH/gpulinkshark.sif"
