@@ -8,6 +8,7 @@ version = "1.0.0"
 description = "Issue/PR linking for SmartSHARK using Cloudflare Clef (System 1 decision model)."
 authors = [{ name = "Lukas Schulte" }]
 requires-python = ">=3.10"
+classifiers = ["License :: OSI Approved :: Apache Software License"]
 dependencies = [
     "mongoengine>=0.23.1",
     "pymongo>=3.12.2",

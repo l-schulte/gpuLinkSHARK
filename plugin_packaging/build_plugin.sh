@@ -9,6 +9,7 @@ rm -rf "$STAGE_DIR"
 mkdir -p "$STAGE_DIR"
 cp -R "$ROOT_DIR/gpulinkshark" "$STAGE_DIR/"
 cp "$ROOT_DIR/pyproject.toml" "$STAGE_DIR/"
+cp "$ROOT_DIR/LICENSE" "$STAGE_DIR/"
 cp "$ROOT_DIR/gpuLinkSHARK.def" "$STAGE_DIR/"
 cp "$SCRIPT_DIR/"* "$STAGE_DIR/"
 
