@@ -19,7 +19,7 @@
         "gres": "gpu:1",
         "constraint": "nvidiagpu&gpumem.24gib"
     },
-    "description": "Links commits to same-repository GitHub Issues/PRs with a System One decision model on a GPU node.",
+    "description": "Links commits to the GitHub and JIRA issues of the same project with a System One decision model on a GPU node.",
     "requires": [
         {
             "name": "vcsSHARK",
@@ -29,7 +29,7 @@
         {
             "name": "issueSHARK",
             "operator": ">=",
-            "version": "2.0.1"
+            "version": "3.0.1"
         }
     ],
     "arguments": [
