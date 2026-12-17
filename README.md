@@ -1,78 +1,66 @@
 # gpuLinkSHARK
 
-Links commit messages to same-repository GitHub Issues and Pull Requests using a System 1 decision model (`Cloudflare/clef` or `Cloudflare/clef-flash`) via `/v1/systemone`.
+Link commits to GitHub issues and pull requests for smartSHARK with a System One decision model, by default [Clef](https://huggingface.co/Cloudflare/clef-flash).
 
-## Assumptions (Optimal Path)
+gpuLinkSHARK extracts the numbers from each commit message, keeps those that exist as an issue or pull request of the project's GitHub repository, and asks the model for the probability that the number really refers to it. Candidates with a probability of at least `--threshold` are stored in `linked_issue_ids` of the `commit` collection; all candidates are stored with their probabilities in the `gpu_link_result` collection.
 
-Any deviation from these assumptions raises an explicit exception rather than falling back:
-- Python >= 3.10.
-- Exactly one `Project`, one `VCSSystem`, and one GitHub `IssueSystem` (`github` in URL with a valid `owner/repo` slug).
-- Every `Commit` has a non-null `message`.
-- Every `Issue` has a unique, non-empty `external_id`.
-- Commits with $>64$ candidate numbers are automatically chunked into 64-question Clef requests.
-- The Clef `/v1/systemone` endpoint is reachable and returns valid `choice` answers with `probabilities`.
+## Requirements
+- Python 3.10+ with the dependencies from `pyproject.toml` (including pycoSHARK >= 2.1.0)
+- Model server with the `/v1/systemone` endpoint (`sglang serve`)
+- GPU with 24 GiB memory for the default model `Cloudflare/clef-flash` (9B)
 
-## Output
+On the SLURM cluster:
+- Apptainer
+- Internet access
+- MongoDB reachable from the GPU nodes
+- `/shared/$USER/hf_cache` for the model weights
+- `/shared/$USER/.hf_token` with a Hugging Face token (optional)
 
-- `Commit.linked_issue_ids` is overwritten for every processed commit (also with `[]`), so links from earlier runs or other linkers do not survive a rerun.
-- One `GpuLinkResult` per commit and `IssueSystem` with at least one candidate stores each candidate's `issue_id` and Clef `probability`; a candidate is linked if `probability >= threshold`. Results of earlier runs are removed for commits that no longer have candidates.
-
-## Default Model
-
-By default, `gpuLinkSHARK` uses **`Cloudflare/clef-flash`** (configured in `main.py`, `plugin_packaging/execute.sh`, and `plugin_packaging/info.json`):
-- **Architecture:** 9B-parameter System 1 decision model (Qwen backbone + joint schema head), served via `sglang serve` on `/v1/systemone`.
-- **Resource profile:** ~20–24 GB VRAM in BF16 (requiring a 24 GiB GPU constraint) and ~18 GB host RAM during weight loading (`32G` SLURM RAM, `2` CPUs).
-- **Override:** Pass `--clef-model <model-id>` (or set `clef_model` in `serverSHARK`), e.g., `Cloudflare/clef` (27B, requires a larger-VRAM GPU).
-
-## Usage
-
-### Local / Direct Execution (on a GPU node with Clef running)
-
+## Install
+pycoSHARK is not on PyPI and has to be installed first; the revision we use is in the `Containerfile`.
 ```bash
-python3 -m gpulinkshark.main \
-  -U "$DB_USER" -P "$DB_PW" -DB "$DB_NAME" -H "$DB_HOST" -p "$DB_PORT" -a admin \
-  --project-name my-project \
-  --clef-url http://127.0.0.1:30000/v1/systemone \
-  --clef-model Cloudflare/clef-flash \
-  --threshold 0.7
+python -m venv .
+source bin/activate
+pip install "pycoshark @ git+https://github.com/smartshark/pycoSHARK.git@<ref>"
+pip install .
 ```
 
-### Manual Push to Slurm (`--push-to-slurm`)
-
-Submits an `sbatch` GPU job that stages `gpuLinkSHARK` to `/shared/$USER/gpulinkshark_slurm`, builds `gpulinkshark.sif` from `gpuLinkSHARK.def` (pass `--slurm-rebuild` to force a rebuild), starts `sglang serve` on the Slurm GPU node (caching Hugging Face weights in `/shared/$USER/hf_cache`), and connects back to MongoDB on `"$DB_HOST"` (loopback `db-hostname` values are rejected):
-
+## Run tests
+The tests need neither a MongoDB nor a GPU.
 ```bash
-python3 -m gpulinkshark.main \
-  -U "$DB_USER" -P "$DB_PW" -DB "$DB_NAME" -H "$DB_HOST" -p "$DB_PORT" -a admin \
-  --project-name my-project \
-  --push-to-slurm \
-  --slurm-partition short \
-  --slurm-gres gpu:1 \
-  --slurm-constraint "nvidiagpu&gpumem.24gib" \
-  --slurm-mem 32G \
-  --slurm-cpus 2 \
-  --limit 20 \
-  --dry-run
+python -m unittest discover -s tests -v
 ```
 
-Run from a `gpuLinkSHARK` checkout (or container), and pass `--slurm-ssh-host <login-node>` if `sbatch` is not available directly on the submitting host.
-
-### Standalone Container
-
-Build the standalone container image from `Containerfile`:
-
+## Build smartSHARK plugin bundle for serverSHARK
 ```bash
-podman build -f Containerfile -t gpu-link-shark:1.0.0 .
+cd plugin_packaging
+./build_plugin.sh
 ```
 
-### serverSHARK Plugin Packaging
+On the cluster, `install.sh` builds the Apptainer images and `execute.sh` starts the model server and links the commits of one project. The SLURM defaults are in `plugin_packaging/info.json`. Set `PYCOSHARK_DEV` to a pycoSHARK checkout to use it instead of the installed version.
 
-`plugin_packaging/` contains `info.json`, `schema.json`, `install.sh`, `execute.sh`, and `build_plugin.sh` to build `gpuLinkSHARK_plugin.tar` for `serverSHARK` orchestration.
+A standalone image can be built with the `Containerfile`; pass `--build-arg PYCOSHARK_SPEC="git+https://github.com/<user>/pycoSHARK.git@<ref>"` to use another pycoSHARK version. The image does not contain the model server.
 
-When executing `gpuLinkSHARK` in `serverSHARK`, these SLURM resource parameters are pre-configured from `plugin_packaging/info.json` (and can be overridden in the execution form):
-- **Job queue:** `gpu` (or `short` for runs under `1:00:00`)
-- **Cores per job:** `2`
-- **Time limit:** `04:00:00`
-- **Memory:** `32G`
-- **GRES:** `gpu:1`
-- **Constraint:** `nvidiagpu&gpumem.24gib`
+## Execution for smartSHARK
+gpuLinkSHARK needs the commits collected by vcsSHARK and the issues collected by issueSHARK. With a running model server:
+```bash
+python -m gpulinkshark.main -U $DBUSER -P $DBPASS -H $DBHOST -p $DBPORT -DB $DBNAME -a $AUTHENTICATION_DB --project-name $PROJECT_NAME --endpoint-url http://127.0.0.1:30000/v1/systemone
+```
+
+`--model` takes the model as `<name>@<Hugging Face commit>` (default `Cloudflare/clef-flash@22b75507981345858dd152fbd9a6f8c0c4068b0a`); the commit pins the weights, so that all projects are linked with the same version. It can be any model the server answers `/v1/systemone` requests for. `--threshold` (default `0.7`) sets the minimum probability for a link. `--limit` processes only the given number of commits. `--dry-run` logs the links without writing to the MongoDB; with `--dry-run-jsonl` the decisions are also written to a file. `--help` lists all arguments.
+
+`--push-to-slurm` submits the run as a SLURM job without serverSHARK. Run it from a checkout or the container; `--slurm-ssh-host` is needed if `sbatch` is not available on the host, and the MongoDB host must not be `localhost`:
+```bash
+python -m gpulinkshark.main -U $DBUSER -P $DBPASS -H $DBHOST -p $DBPORT -DB $DBNAME -a $AUTHENTICATION_DB --project-name $PROJECT_NAME --push-to-slurm --slurm-partition gpu --slurm-ssh-host $LOGIN_NODE
+```
+
+The job builds `gpulinkshark.sif` in `/shared/$USER/gpulinkshark_slurm` only if it does not exist. Pass `--slurm-rebuild` after updating gpuLinkSHARK, otherwise the old image is used.
+
+`linked_issue_ids` is overwritten for every processed commit, also with an empty list, so links from earlier runs or other plugins (e.g. linkSHARK) are lost. The `gpu_link_result` document of a commit is replaced as well, and deleted if the commit no longer has candidates.
+
+issueSHARK creates a new issue system on every run. gpuLinkSHARK uses the latest one of each GitHub repository; a project may have several repositories. `gpu_link_result` documents of older issue systems are kept.
+
+Data that does not match the expectations raises an error instead of being skipped: the project must have exactly one VCS system, all its issue systems must be on GitHub, every commit needs a message, and issue numbers must be unique within an issue system.
+
+## License
+gpuLinkSHARK is licensed under the Apache License 2.0 (`LICENSE`).
