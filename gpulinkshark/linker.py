@@ -89,8 +89,7 @@ class GpuLinkSHARK:
             raise OptimalPathError(f"Expected at least 1 IssueSystem for {self._cfg.project_name!r}, found 0")
 
         targets: list[tuple[Any, str, dict[str, CandidateMeta]]] = []
-        for issue_system in issue_systems:
-            repo_slug = self._extract_github_slug(issue_system.url)
+        for repo_slug, issue_system in self._latest_issue_systems(issue_systems).items():
             candidates_by_id = self._build_candidate_index(issue_system.id)
             self._log.info("Loaded %d Issue/PR candidates for %s", len(candidates_by_id), repo_slug)
             targets.append((issue_system, repo_slug, candidates_by_id))
@@ -306,6 +305,20 @@ class GpuLinkSHARK:
             raise OptimalPathError(f"Could not extract owner/repo slug from URL: {url!r}")
         slug = match.group("slug")
         return slug[:-4].lower() if slug.endswith(".git") else slug.lower()
+
+    @classmethod
+    def _latest_issue_systems(cls, issue_systems: list[Any]) -> dict[str, Any]:
+        """Map each GitHub repo slug to its most recently collected IssueSystem.
+
+        issueSHARK creates a new IssueSystem on every run and stores changed issues as new documents, so using all
+        IssueSystems of a repository would link a commit to several versions of the same issue.
+        """
+        latest: dict[str, Any] = {}
+        for issue_system in issue_systems:
+            slug = cls._extract_github_slug(issue_system.url)
+            if slug not in latest or issue_system.collection_date > latest[slug].collection_date:
+                latest[slug] = issue_system
+        return latest
 
     @staticmethod
     def _get_single(queryset: Any, label: str) -> Any:
