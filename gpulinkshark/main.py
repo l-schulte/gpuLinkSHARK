@@ -21,7 +21,7 @@ def _package_version() -> str:
     try:
         return version("gpuLinkSHARK")
     except PackageNotFoundError:
-        return "1.0.0"
+        return "1.1.0"
 
 
 def main() -> None:
