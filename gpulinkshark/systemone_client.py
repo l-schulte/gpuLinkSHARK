@@ -83,6 +83,8 @@ class SystemOneClient:
             raise SystemOneRequestError(f"Model server HTTP {exc.code}: {body}") from exc
         except urllib.error.URLError as exc:
             raise SystemOneRequestError(f"Failed to reach endpoint {self._endpoint_url}: {exc.reason}") from exc
+        except TimeoutError as exc:
+            raise SystemOneRequestError(f"No response from {self._endpoint_url} within {self._timeout_s:.0f}s") from exc
 
         try:
             data = json.loads(raw_body)

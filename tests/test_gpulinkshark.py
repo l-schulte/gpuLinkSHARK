@@ -214,6 +214,15 @@ class TestGpuLinkSHARK(unittest.TestCase):
         for url in ("https://github.com/octo/repo.git", "https://github.com/octo/repo/", "git@github.com:octo/repo.git"):
             self.assertEqual(GpuLinkSHARK._extract_github_slug(url), "octo/repo")
 
+    def test_request_timeout_names_the_commit(self) -> None:
+        commit = _FakeObj(id="cid-1", revision_hash="abc123", message="Fix #10", linked_issue_ids=[])
+        issue = _FakeObj(id="obj-10", external_id="10", title="t", status="open")
+        linker = GpuLinkSHARK(_make_config())
+        candidates = {"10": [CandidateMeta("10", issue, "t", False, "open", None, "its-1", "GitHub")]}  # type: ignore[arg-type]
+        with patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")):
+            with self.assertRaisesRegex(SystemOneRequestError, "abc123.*within 10s"):
+                linker.evaluate_commit(commit, "octo/repo", candidates)  # type: ignore[arg-type]
+
     def test_uses_latest_issue_system_per_url(self) -> None:
         old = _FakeObj(id="its-1", url="https://api.github.com/repos/octo/a/issues", collection_date=datetime(2026, 1, 1))
         new = _FakeObj(id="its-2", url="https://api.github.com/repos/octo/a/issues", collection_date=datetime(2026, 2, 1))

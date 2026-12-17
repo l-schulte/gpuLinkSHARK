@@ -47,8 +47,8 @@ def main() -> None:
     parser.add_argument(
         "--request-timeout-s",
         type=float,
-        default=30.0,
-        help="HTTP timeout in seconds for model requests.",
+        default=120.0,
+        help="HTTP timeout in seconds for model requests; the run fails if it is exceeded.",
     )
     parser.add_argument(
         "--wait-for-server-s",

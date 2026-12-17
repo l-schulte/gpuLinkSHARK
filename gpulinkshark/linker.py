@@ -23,7 +23,7 @@ from pycoshark.mongomodels import (
 from pycoshark.utils import create_mongodb_uri_string
 
 from gpulinkshark.config import Config
-from gpulinkshark.systemone_client import SystemOneClient
+from gpulinkshark.systemone_client import SystemOneClient, SystemOneRequestError
 
 MAX_QUESTIONS = 64
 
@@ -230,7 +230,12 @@ class GpuLinkSHARK:
                 }
                 for num, meta in chunk
             }
-            answers.update(self._client.decide_nouls(state, questions))
+            try:
+                answers.update(self._client.decide_nouls(state, questions))
+            except SystemOneRequestError as exc:
+                raise SystemOneRequestError(
+                    f"Commit {commit.revision_hash} ({len(state)} characters, {len(chunk)} questions): {exc}"
+                ) from exc
 
         linked_ids: list[Any] = []
         candidate_decisions: dict[str, Any] = {}
