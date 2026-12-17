@@ -63,9 +63,9 @@ from gpulinkshark.slurm import (  # noqa: E402
     SlurmSubmissionError,
     _find_repo_root,
     _stage_gpulink_source,
+    build_sbatch_command,
     monitor_slurm_job,
     parse_sbatch_job_id,
-    render_sbatch_script,
     submit_to_slurm,
 )
 
@@ -223,38 +223,53 @@ class TestGpuLinkSHARK(unittest.TestCase):
             with self.assertRaises(SystemOneProtocolError):
                 client.decide_nouls({"commit_message": "x"}, questions)
 
-    def test_render_sbatch_script_targets_remote_db_and_starts_sglang(self) -> None:
+    def test_build_sbatch_command_passes_arguments_in_info_json_order(self) -> None:
+        import shlex
+        from pathlib import Path
+
         cfg = _make_config(
             db_host="db.example.org",
+            db_password="p w'$x",
             project_name="bhima",
             limit=10,
             dry_run=True,
         )
         slurm = SlurmConfig(partition="gpu", gres="gpu:1", constraint="nvidiagpu&gpumem.24gib")
-        script = render_sbatch_script(cfg, slurm)
-        self.assertIn("#SBATCH --partition=gpu", script)
-        self.assertIn("#SBATCH --chdir=/tmp", script)
-        self.assertIn("#SBATCH --gres=gpu:1", script)
-        self.assertIn("#SBATCH --constraint=nvidiagpu&gpumem.24gib", script)
-        self.assertIn("#SBATCH --output=/shared/%u/slurm_logs/%x_%j.out", script)
-        self.assertIn('export HF_HOME="/shared/$USER/hf_cache"', script)
-        self.assertIn('export APPTAINER_CONFIGDIR="/shared/$USER/.apptainer"', script)
-        self.assertIn('export APPTAINER_TMPDIR="/local/$USER/apptainer_tmp_$SLURM_JOB_ID"', script)
-        self.assertIn("--db-hostname db.example.org", script)
-        self.assertIn('apptainer exec --nv --bind "/shared/$USER:/shared/$USER" "$SGLANG_SIF" sglang serve', script)
-        self.assertIn("--mem-fraction-static 0.88", script)
-        self.assertIn("--max-running-requests 8", script)
-        self.assertIn('GPULINK_DIR="/shared/$USER/gpulinkshark_slurm"', script)
-        self.assertIn('[ -f "$GPULINK_SIF" ] || (cd "$GPULINK_DIR" && apptainer build "$GPULINK_SIF" "$GPULINK_DIR/gpuLinkSHARK.def")', script)
-        self.assertIn('apptainer exec --bind "/shared/$USER:/shared/$USER" "$GPULINK_SIF" python3 -m gpulinkshark.main', script)
-        self.assertIn("SERVER_PORT=$((20000 + SLURM_JOB_ID % 10000))", script)
-        self.assertIn('--port "$SERVER_PORT"', script)
-        self.assertIn('--endpoint-url "http://127.0.0.1:$SERVER_PORT/v1/systemone"', script)
-        self.assertIn(
-            '--wait-for-server-s 1200 --limit 10 --dry-run --dry-run-jsonl "/shared/$USER/slurm_logs/gpulinkshark-bhima_dry_run.jsonl"',
-            script,
+        words = shlex.split(build_sbatch_command(cfg, slurm))
+        script = words.index("/shared/$USER/gpulinkshark_slurm/execute.sh")
+        for option in (
+            "--job-name=gpulinkshark-bhima",
+            "--partition=gpu",
+            "--chdir=/tmp",
+            "--gres=gpu:1",
+            "--constraint=nvidiagpu&gpumem.24gib",
+            "--output=/shared/%u/slurm_logs/%x_%j.out",
+        ):
+            self.assertIn(option, words[1:script])
+
+        info_json = Path(__file__).resolve().parent.parent / "plugin_packaging" / "info.json"
+        arguments = [a for a in json.loads(info_json.read_text(encoding="utf-8"))["arguments"] if a["type"] == "execute"]
+        names = [a["name"] for a in sorted(arguments, key=lambda a: a["position"])]
+        passed = dict(zip(names, words[script + 1 :]))
+        self.assertEqual(passed["plugin_path"], "/shared/$USER/gpulinkshark_slurm")
+        self.assertEqual(passed["db_password"], "p w'$x")
+        self.assertEqual(passed["db_hostname"], "db.example.org")
+        self.assertEqual(passed["ssl_enabled"], "")
+        self.assertEqual(passed["project_name"], "bhima")
+        self.assertEqual(passed["model"], cfg.model)
+        self.assertEqual(passed["threshold"], str(cfg.threshold))
+        self.assertEqual(
+            words[script + 1 + len(names) :],
+            [
+                "--request-timeout-s",
+                str(cfg.request_timeout_s),
+                "--limit",
+                "10",
+                "--dry-run",
+                "--dry-run-jsonl",
+                "/shared/$USER/slurm_logs/gpulinkshark-bhima_dry_run.jsonl",
+            ],
         )
-        self.assertNotIn("python3 - <<", script)
 
     def test_model_revision_is_pinned_and_required(self) -> None:
         from pathlib import Path
@@ -264,12 +279,10 @@ class TestGpuLinkSHARK(unittest.TestCase):
         self.assertEqual([a["default"] for a in arguments if a["name"] == "model"], [DEFAULT_MODEL])
 
         slurm = SlurmConfig(partition="gpu")
-        script = render_sbatch_script(_make_config(db_host="db.example.org", model="org/model@abc"), slurm)
-        self.assertIn("--model-path org/model ", script)
-        self.assertIn("--revision abc ", script)
-        self.assertIn("--model org/model@abc ", script)
+        command = build_sbatch_command(_make_config(db_host="db.example.org", model="org/model@abc"), slurm)
+        self.assertIn(" org/model@abc ", command)
         with self.assertRaises(ValueError):
-            render_sbatch_script(_make_config(db_host="db.example.org", model="org/model"), slurm)
+            build_sbatch_command(_make_config(db_host="db.example.org", model="org/model"), slurm)
 
     def test_slurm_config_rejects_invalid_poll_interval(self) -> None:
         with self.assertRaises(ValueError):
@@ -567,11 +580,11 @@ class TestGpuLinkSHARK(unittest.TestCase):
             with self.assertRaises(SystemOneRequestError):
                 client.wait_until_ready(timeout_s=0.05, poll_interval_s=0.0)
 
-    def test_render_sbatch_script_rejects_loopback_db_host(self) -> None:
+    def test_build_sbatch_command_rejects_loopback_db_host(self) -> None:
         cfg = _make_config(db_host="localhost")
         slurm = SlurmConfig(partition="gpu")
         with self.assertRaises(ValueError):
-            render_sbatch_script(cfg, slurm)
+            build_sbatch_command(cfg, slurm)
 
     def test_submit_to_slurm_raises_on_nonzero_sbatch_exit(self) -> None:
         cfg = _make_config(db_host="db.example.org")
@@ -581,7 +594,8 @@ class TestGpuLinkSHARK(unittest.TestCase):
         with patch("subprocess.run", side_effect=[stage_ok, sbatch_fail]) as mock_run:
             with self.assertRaises(SlurmSubmissionError):
                 submit_to_slurm(cfg, slurm)
-        self.assertEqual(mock_run.call_args.args[0], ["ssh", "slurm-login", "sbatch"])
+        self.assertEqual(mock_run.call_args.args[0][:2], ["ssh", "slurm-login"])
+        self.assertTrue(mock_run.call_args.args[0][2].startswith("sh -c 'sbatch "))
 
     def test_submit_to_slurm_returns_sbatch_output(self) -> None:
         cfg = _make_config(db_host="db.example.org")
@@ -626,18 +640,20 @@ class TestGpuLinkSHARK(unittest.TestCase):
     def test_stage_gpulink_source_streams_tar_over_ssh_without_pycache(self) -> None:
         import tarfile
 
-        slurm = SlurmConfig(partition="gpu", ssh_host="slurm-login")
+        slurm = SlurmConfig(partition="gpu", ssh_host="slurm-login", rebuild_sif=True)
         ok_proc = _FakeObj(returncode=0, stdout=b"", stderr=b"")
         with patch("subprocess.run", return_value=ok_proc) as mock_run:
             _stage_gpulink_source(slurm)
 
         cmd = mock_run.call_args.args[0]
         self.assertEqual(cmd[:2], ["ssh", "slurm-login"])
+        self.assertIn('rm -f "/shared/$USER/gpulinkshark_slurm/gpulinkshark.sif"', cmd[2])
         tar_bytes = mock_run.call_args.kwargs["input"]
         with tarfile.open(fileobj=BytesIO(tar_bytes), mode="r:") as tar:
             names = tar.getnames()
         self.assertIn("pyproject.toml", names)
         self.assertIn("gpuLinkSHARK.def", names)
+        self.assertIn("execute.sh", names)
         self.assertIn("gpulinkshark/slurm.py", names)
         self.assertFalse(any("__pycache__" in n for n in names))
 

@@ -6,10 +6,9 @@ From: python:3.12-slim
     pyproject.toml /gpuLinkSHARK/pyproject.toml
 
 %post
-    apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
     # pycoSHARK 2.1.0 (first version with GpuLinkResult); pinned by commit because 2.1.0 is not tagged yet.
     pip install --no-cache-dir \
         "mongoengine>=0.23.1" \
         "pymongo>=3.12.2" \
-        "pycoshark @ git+https://github.com/smartshark/pycoSHARK.git@a4f40fae45f113be263699c3b3a3d3ea398728b9"
+        "pycoshark @ https://github.com/smartshark/pycoSHARK/archive/a4f40fae45f113be263699c3b3a3d3ea398728b9.tar.gz"
     pip install --no-cache-dir --no-deps /gpuLinkSHARK
