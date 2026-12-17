@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gpuLinkSHARK"
-version = "1.0.0"
+version = "1.1.0"
 description = "Issue/PR linking for SmartSHARK with a System One decision model."
 authors = [{ name = "Lukas Schulte" }]
 requires-python = ">=3.10"

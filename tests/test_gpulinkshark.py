@@ -133,22 +133,26 @@ class TestGpuLinkSHARK(unittest.TestCase):
         }
 
         candidates = {
-            "42": CandidateMeta(
+            "42": [CandidateMeta(
                 external_id="42",
                 issue=_FakeObj(id="obj-42"),  # type: ignore[arg-type]
                 title="Add dark mode",
                 is_pull_request=False,
                 status="open",
                 created_at_iso=datetime(2024, 1, 1, tzinfo=timezone.utc).isoformat(),
-            ),
-            "108": CandidateMeta(
+                issue_system_id="its-1",
+                issue_system_name="GitHub",
+            )],
+            "108": [CandidateMeta(
                 external_id="108",
                 issue=_FakeObj(id="obj-108"),  # type: ignore[arg-type]
                 title="Fix parser crash on empty payload",
                 is_pull_request=True,
                 status="closed",
                 created_at_iso=datetime(2024, 11, 1, tzinfo=timezone.utc).isoformat(),
-            ),
+                issue_system_id="its-1",
+                issue_system_name="GitHub",
+            )],
         }
 
         commit = _FakeObj(
@@ -180,14 +184,16 @@ class TestGpuLinkSHARK(unittest.TestCase):
         client = _StubClient()
         linker = GpuLinkSHARK(_make_config(), client=client)  # type: ignore[arg-type]
         candidates = {
-            str(i): CandidateMeta(
+            str(i): [CandidateMeta(
                 external_id=str(i),
                 issue=_FakeObj(id=f"obj-{i}"),  # type: ignore[arg-type]
                 title=f"Issue {i}",
                 is_pull_request=False,
                 status="open",
                 created_at_iso=None,
-            )
+                issue_system_id="its-1",
+                issue_system_name="GitHub",
+            )]
             for i in range(1, 66)
         }
         commit = _FakeObj(
@@ -200,16 +206,31 @@ class TestGpuLinkSHARK(unittest.TestCase):
         self.assertEqual(len(linked), 65)
         self.assertIn("Commit date: 2024-12-01T00:00:00+00:00", client.last_state)
 
-    def test_raises_on_non_github_issue_system(self) -> None:
+    def test_raises_on_non_github_vcs_system(self) -> None:
         with self.assertRaises(OptimalPathError):
             GpuLinkSHARK._extract_github_slug("https://issues.apache.org/jira")
 
-    def test_uses_latest_issue_system_per_repository(self) -> None:
+    def test_extracts_slug_from_https_and_ssh_urls(self) -> None:
+        for url in ("https://github.com/octo/repo.git", "https://github.com/octo/repo/", "git@github.com:octo/repo.git"):
+            self.assertEqual(GpuLinkSHARK._extract_github_slug(url), "octo/repo")
+
+    def test_request_timeout_names_the_commit(self) -> None:
+        commit = _FakeObj(id="cid-1", revision_hash="abc123", message="Fix #10", linked_issue_ids=[])
+        issue = _FakeObj(id="obj-10", external_id="10", title="t", status="open")
+        linker = GpuLinkSHARK(_make_config())
+        candidates = {"10": [CandidateMeta("10", issue, "t", False, "open", None, "its-1", "GitHub")]}  # type: ignore[arg-type]
+        with patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")):
+            with self.assertRaisesRegex(SystemOneRequestError, "abc123.*within 10s"):
+                linker.evaluate_commit(commit, "octo/repo", candidates)  # type: ignore[arg-type]
+
+    def test_uses_latest_issue_system_per_url(self) -> None:
         old = _FakeObj(id="its-1", url="https://api.github.com/repos/octo/a/issues", collection_date=datetime(2026, 1, 1))
         new = _FakeObj(id="its-2", url="https://api.github.com/repos/octo/a/issues", collection_date=datetime(2026, 2, 1))
-        other = _FakeObj(id="its-3", url="https://api.github.com/repos/octo/b/issues", collection_date=datetime(2025, 1, 1))
-        for systems in ([old, new, other], [new, old, other]):
-            self.assertEqual(GpuLinkSHARK._latest_issue_systems(systems), {"octo/a": new, "octo/b": other})
+        jira = _FakeObj(
+            id="its-3", url="https://jira.example.org/rest/api/2/search?jql=project=ABC", collection_date=datetime(2025, 1, 1)
+        )
+        for systems in ([old, new, jira], [new, old, jira]):
+            self.assertEqual(GpuLinkSHARK._latest_issue_systems(systems), [new, jira])
 
     def test_systemone_client_raises_on_malformed_response(self) -> None:
         client = SystemOneClient("http://localhost:30000/v1/systemone", "Cloudflare/clef-flash")
@@ -302,14 +323,16 @@ class TestGpuLinkSHARK(unittest.TestCase):
 
         linker = GpuLinkSHARK(_make_config(), client=_StubClient())  # type: ignore[arg-type]
         candidates = {
-            "10": CandidateMeta(
+            "10": [CandidateMeta(
                 external_id="10",
                 issue=_FakeObj(id="obj-10"),  # type: ignore[arg-type]
                 title="Fix login crash",
                 is_pull_request=False,
                 status="closed",
                 created_at_iso="2024-01-01T00:00:00+00:00",
-            )
+                issue_system_id="its-1",
+                issue_system_name="GitHub",
+            )]
         }
         commit = _FakeObj(
             revision_hash="abc123",
@@ -369,8 +392,10 @@ class TestGpuLinkSHARK(unittest.TestCase):
             patch("urllib.request.urlopen", side_effect=lambda *args, **kwargs: _FakeHTTPResponse(response_payload)),
         ):
             mock_proj.objects.return_value = [_FakeObj(id="proj-1")]
-            mock_vcs.objects.return_value = [_FakeObj(id="vcs-1")]
-            mock_its.objects.return_value = issue_systems or [_FakeObj(id="its-1", url="https://github.com/octo/repo")]
+            mock_vcs.objects.return_value = [_FakeObj(id="vcs-1", url="https://github.com/octo/repo.git")]
+            mock_its.objects.return_value = issue_systems or [
+                _FakeObj(id="its-1", url="https://github.com/octo/repo", type="github")
+            ]
             mock_issue.objects.side_effect = (
                 (lambda issue_system_ids=None: [i for i in issues if getattr(i, "issue_system_id", None) == issue_system_ids])
                 if issue_systems and len(issue_systems) > 1
@@ -440,8 +465,8 @@ class TestGpuLinkSHARK(unittest.TestCase):
             }
         }
         issue_systems = [
-            _FakeObj(id="its-1", url="https://github.com/octo/repo-a"),
-            _FakeObj(id="its-2", url="https://github.com/octo/repo-b"),
+            _FakeObj(id="its-1", url="https://github.com/octo/repo-a", type="github"),
+            _FakeObj(id="its-2", url="https://github.com/octo/repo-b", type="github"),
         ]
 
         total = self._run_with_mock_db(
@@ -464,6 +489,72 @@ class TestGpuLinkSHARK(unittest.TestCase):
             [(c.issue_id, c.probability) for c in audit_1["set__candidates"]],
             [("obj-10", 0.95)],
         )
+
+    def test_links_jira_and_github_issues_in_one_run(self) -> None:
+        commit = _FakeObj(id="cid-1", revision_hash="c1", message="ABC-10 Fix login (#20)", linked_issue_ids=[])
+        issues = [
+            _FakeObj(id=f"obj-{ext}", issue_system_id=its, external_id=ext, title="t", status="open")
+            for its, ext in (("jira", "ABC-10"), ("jira", "XYZ-10"), ("gh", "10"), ("gh", "20"))
+        ]
+        issue_systems = [
+            _FakeObj(id="jira", url="https://jira.example.org/rest/api/2/search?jql=project=ABC", type="jira"),
+            _FakeObj(id="gh", url="https://api.github.com/repos/octo/repo/issues", type="github"),
+        ]
+        probabilities = {"ref_ABC-10": 0.95, "ref_XYZ-10": 0.1, "ref_10": 0.1, "ref_20": 0.9}
+        response_payload = {"answers": {key: {"type": "noul", "noul": p} for key, p in probabilities.items()}}
+
+        self._run_with_mock_db(_make_config(), [commit], issues, response_payload, issue_systems=issue_systems)
+
+        self.assertEqual(self._updated, [("cid-1", {"set__linked_issue_ids": ["obj-ABC-10", "obj-20"]})])
+        self.assertEqual(
+            [(its, [c.issue_id for c in upd["set__candidates"]]) for _, its, upd in self._audit_updated],
+            [("jira", ["obj-ABC-10", "obj-XYZ-10"]), ("gh", ["obj-10", "obj-20"])],
+        )
+
+    def test_asks_about_all_issue_systems_in_one_request_in_fixed_order(self) -> None:
+        issues = [
+            _FakeObj(id=f"obj-{ext}", issue_system_id=its, external_id=ext, title="t", status="open")
+            for its, ext in (("jira", "XYZ-10"), ("jira", "ABC-10"), ("jira", "ABC-9"), ("gh", "100"), ("gh", "10"))
+        ]
+        systems = [_FakeObj(id="jira", url="u1", type="jira"), _FakeObj(id="gh", url="u2", type="github")]
+        commit = _FakeObj(revision_hash="c1", message="Merge #100: ABC-10, ABC-9")
+        requests: list[tuple[str, dict]] = []
+
+        class _StubClient:
+            def decide_nouls(self, state: str, questions: dict) -> dict[str, float]:
+                requests.append((state, questions))
+                return {key: 0.95 for key in questions}
+
+        linker = GpuLinkSHARK(_make_config(), client=_StubClient())  # type: ignore[arg-type]
+        for order in (1, -1):
+            with patch("gpulinkshark.linker.Issue") as mock_issue:
+                mock_issue.objects.side_effect = lambda issue_system_ids: [
+                    i for i in issues[::order] if i.issue_system_id == issue_system_ids
+                ]
+                index = linker._build_candidate_index(systems[::order])
+            linker.evaluate_commit(commit, "octo/repo", index)  # type: ignore[arg-type]
+
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[0], requests[1])
+        state, questions = requests[0]
+        self.assertEqual(list(questions), ["ref_ABC-9", "ref_10", "ref_ABC-10", "ref_XYZ-10", "ref_100"])
+        self.assertIn("- ABC-9 (type=Jira issue, status=open", state)
+        self.assertEqual(
+            questions["ref_ABC-10"]["instructions"],
+            "Does the number 10 in the commit message of the repository octo/repo refer to the Jira issue "
+            "with the key ABC-10?",
+        )
+
+    def test_raises_on_unknown_issue_system_type_and_shared_keys(self) -> None:
+        issue = _FakeObj(id="obj-10", external_id="10", title="t", status="open")
+        with patch("gpulinkshark.linker.Issue") as mock_issue:
+            mock_issue.objects.return_value = [issue]
+            with self.assertRaisesRegex(OptimalPathError, "u1 has type None"):
+                GpuLinkSHARK._build_candidate_index([_FakeObj(id="a", url="u1", type=None)])
+            with self.assertRaisesRegex(OptimalPathError, "Duplicate Issue external_id '10'"):
+                GpuLinkSHARK._build_candidate_index(
+                    [_FakeObj(id="a", url="u1", type="github"), _FakeObj(id="b", url="u2", type="github")]
+                )
 
     def test_dry_run_jsonl_records_accepted_and_rejected_candidates(self) -> None:
         import tempfile

@@ -23,12 +23,15 @@ from pycoshark.mongomodels import (
 from pycoshark.utils import create_mongodb_uri_string
 
 from gpulinkshark.config import Config
-from gpulinkshark.systemone_client import SystemOneClient
+from gpulinkshark.systemone_client import SystemOneClient, SystemOneRequestError
 
 MAX_QUESTIONS = 64
 
+# IssueSystem.type -> name in the prompt
+_ISSUE_SYSTEM_NAMES = {"github": "GitHub", "jira": "Jira", "bugzilla": "Bugzilla"}
+
 _MD_STRIP_RE = re.compile(r"```[\s\S]*?```|`[^`\n]+`|<!--[\s\S]*?-->", re.MULTILINE)
-_GH_SLUG_RE = re.compile(r"github\.com/(?:repos/)?(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)", re.IGNORECASE)
+_GH_SLUG_RE = re.compile(r"github\.com[/:](?:repos/)?(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)", re.IGNORECASE)
 _SHA_TOKEN_RE = re.compile(r"\b[0-9a-f]{40}\b", re.IGNORECASE)
 # Expected matches (group 'num'):
 #   "#123", "(#123)", "GH-123", "gh-123", "fixes 123", "PR 123", "issue_123",
@@ -52,10 +55,17 @@ class CandidateMeta:
     is_pull_request: bool
     status: str | None
     created_at_iso: str | None
+    issue_system_id: Any
+    issue_system_name: str
+
+    @property
+    def kind(self) -> str:
+        """Name in the prompt, e.g. "Jira issue" or "GitHub pull request"."""
+        return f"{self.issue_system_name} {'pull request' if self.is_pull_request else 'issue'}"
 
 
 class GpuLinkSHARK:
-    """Links commits to same-repository GitHub Issues/PRs via a System One decision model."""
+    """Links commits to the Issues/PRs of the same project via a System One decision model."""
 
     def __init__(self, cfg: Config, client: SystemOneClient | None = None) -> None:
         self._cfg = cfg
@@ -88,11 +98,13 @@ class GpuLinkSHARK:
         if not issue_systems:
             raise OptimalPathError(f"Expected at least 1 IssueSystem for {self._cfg.project_name!r}, found 0")
 
-        targets: list[tuple[Any, str, dict[str, CandidateMeta]]] = []
-        for repo_slug, issue_system in self._latest_issue_systems(issue_systems).items():
-            candidates_by_id = self._build_candidate_index(issue_system.id)
-            self._log.info("Loaded %d Issue/PR candidates for %s", len(candidates_by_id), repo_slug)
-            targets.append((issue_system, repo_slug, candidates_by_id))
+        repo_slug = self._extract_github_slug(vcs_system.url)
+        issue_systems = self._latest_issue_systems(issue_systems)
+        candidates_by_number = self._build_candidate_index(issue_systems)
+        candidates_by_id = {meta.external_id: meta for metas in candidates_by_number.values() for meta in metas}
+        for issue_system in issue_systems:
+            count = sum(meta.issue_system_id == issue_system.id for meta in candidates_by_id.values())
+            self._log.info("Loaded %d Issue/PR candidates from %s", count, issue_system.url)
 
         total_links = 0
         commits_qs = Commit.objects(vcs_system_ids=vcs_system.id).only(
@@ -104,8 +116,7 @@ class GpuLinkSHARK:
         # Materialize lightweight commit tuples so long-running model HTTP calls cannot hit MongoDB's cursor timeout.
         commits = list(commits_qs)
         total_commits = len(commits)
-        target_label = ", ".join(slug for _, slug, _ in targets)
-        self._log.info("Processing %d commits for %s", total_commits, target_label)
+        self._log.info("Processing %d commits for %s", total_commits, repo_slug)
 
         # Audit documents of earlier runs; removed below when a commit no longer has candidates for an IssueSystem.
         existing_audits = {
@@ -118,45 +129,41 @@ class GpuLinkSHARK:
 
         next_progress_pct = 5
         for idx, commit in enumerate(commits, start=1):
-            all_linked_ids: list[Any] = []
-            seen_issue_ids: set[Any] = set()
-            for issue_system, repo_slug, candidates_by_id in targets:
-                linked_ids, decision_record = self.evaluate_commit(commit, repo_slug, candidates_by_id)
-                if decision_record is not None:
-                    if write_dry_run_jsonl:
-                        dry_run_records.append(decision_record)
-                    if not self._cfg.dry_run:
-                        candidates_audit = [
-                            GpuLinkCandidate(issue_id=candidates_by_id[num].issue.id, probability=info["probability"])
-                            for num, info in decision_record["candidates"].items()
-                        ]
+            linked_ids, decision_record = self.evaluate_commit(commit, repo_slug, candidates_by_number)
+            if decision_record is not None and write_dry_run_jsonl:
+                dry_run_records.append(decision_record)
+            if self._cfg.dry_run:
+                if linked_ids:
+                    self._log.info("[DRY-RUN] %s -> %s", commit.revision_hash, linked_ids)
+            else:
+                audits: dict[Any, list[GpuLinkCandidate]] = {}
+                for key, info in (decision_record["candidates"] if decision_record else {}).items():
+                    meta = candidates_by_id[key]
+                    audits.setdefault(meta.issue_system_id, []).append(
+                        GpuLinkCandidate(issue_id=meta.issue.id, probability=info["probability"])
+                    )
+                for issue_system in issue_systems:
+                    if issue_system.id in audits:
                         GpuLinkResult.objects(commit_id=commit.id, issue_system_id=issue_system.id).update_one(
                             set__vcs_system_id=vcs_system.id,
-                            set__candidates=candidates_audit,
+                            set__candidates=audits[issue_system.id],
                             set__model=self._cfg.model,
                             set__threshold=self._cfg.threshold,
                             set__created_at=datetime.now(timezone.utc),
                             upsert=True,
                         )
-                elif not self._cfg.dry_run and (commit.id, issue_system.id) in existing_audits:
-                    GpuLinkResult.objects(commit_id=commit.id, issue_system_id=issue_system.id).delete()
-                for issue_id in linked_ids:
-                    if issue_id not in seen_issue_ids:
-                        seen_issue_ids.add(issue_id)
-                        all_linked_ids.append(issue_id)
-            if self._cfg.dry_run:
-                if all_linked_ids:
-                    self._log.info("[DRY-RUN] %s -> %s", commit.revision_hash, all_linked_ids)
-            elif list(commit.linked_issue_ids) != all_linked_ids:
-                # gpuLinkSHARK owns Commit.linked_issue_ids: overwrite (also with []) so links from earlier runs
-                # or other linkers do not survive.
-                Commit.objects(id=commit.id).update_one(set__linked_issue_ids=all_linked_ids)
-            total_links += len(all_linked_ids)
+                    elif (commit.id, issue_system.id) in existing_audits:
+                        GpuLinkResult.objects(commit_id=commit.id, issue_system_id=issue_system.id).delete()
+                if list(commit.linked_issue_ids) != linked_ids:
+                    # gpuLinkSHARK owns Commit.linked_issue_ids: overwrite (also with []) so links from earlier runs
+                    # or other linkers do not survive.
+                    Commit.objects(id=commit.id).update_one(set__linked_issue_ids=linked_ids)
+            total_links += len(linked_ids)
             pct = (idx * 100) // total_commits
             if pct >= next_progress_pct:
                 self._log.info(
                     "Progress %s: %d/%d commits (%d%%), %d links created",
-                    target_label,
+                    repo_slug,
                     idx,
                     total_commits,
                     pct,
@@ -171,31 +178,34 @@ class GpuLinkSHARK:
                 for record in dry_run_records:
                     jsonl_file.write(json.dumps(record) + "\n")
             self._log.info("Wrote dry-run decisions to %s", jsonl_path)
-        self._log.info("Finished linking %s: %d total links created", target_label, total_links)
+        self._log.info("Finished linking %s: %d total links created", repo_slug, total_links)
         return total_links
 
     def link_commit(
         self,
         commit: Commit,
         repo_slug: str,
-        candidates_by_id: dict[str, CandidateMeta],
+        candidates_by_number: dict[str, list[CandidateMeta]],
     ) -> list[Any]:
         """Evaluate candidate numbers in a single commit message with the model."""
-        linked_ids, _ = self.evaluate_commit(commit, repo_slug, candidates_by_id)
+        linked_ids, _ = self.evaluate_commit(commit, repo_slug, candidates_by_number)
         return linked_ids
 
     def evaluate_commit(
         self,
         commit: Commit,
         repo_slug: str,
-        candidates_by_id: dict[str, CandidateMeta],
+        candidates_by_number: dict[str, list[CandidateMeta]],
     ) -> tuple[list[Any], dict[str, Any] | None]:
         """Evaluate candidate numbers in a commit and return (linked_ids, decision_record)."""
         if not isinstance(commit.message, str):
             raise OptimalPathError(f"Commit {commit.revision_hash} has non-string message: {commit.message!r}")
 
-        candidate_nums = [n for n in self.extract_candidate_numbers(commit.message) if n in candidates_by_id]
-        if not candidate_nums:
+        # Ascending by number, so that the prompt does not depend on the order in which the database returns the issues.
+        numbers = sorted(self.extract_candidate_numbers(commit.message), key=lambda num: (int(num), num))
+        numbered_candidates = [(num, meta) for num in numbers for meta in candidates_by_number.get(num, [])]
+        candidates = [meta for _, meta in numbered_candidates]
+        if not candidates:
             return [], None
 
         author_date = getattr(commit, "author_date", None)
@@ -204,34 +214,37 @@ class GpuLinkSHARK:
             commit_hash=commit.revision_hash,
             commit_date=author_date.isoformat() if author_date is not None else "unknown",
             commit_message=commit.message,
-            candidate_nums=candidate_nums,
-            candidates_by_id=candidates_by_id,
+            candidates=candidates,
         )
 
         answers: dict[str, float] = {}
-        for start in range(0, len(candidate_nums), MAX_QUESTIONS):
-            chunk = candidate_nums[start : start + MAX_QUESTIONS]
+        for start in range(0, len(candidates), MAX_QUESTIONS):
+            chunk = numbered_candidates[start : start + MAX_QUESTIONS]
             questions = {
-                f"ref_{num}": {
+                f"ref_{meta.external_id}": {
                     "type": "noul",
                     "instructions": (
-                        f"Does the number {num} in the commit message refer to an Issue or Pull Request "
-                        f"of repository {repo_slug}?"
+                        f"Does the number {num} in the commit message of the repository {repo_slug} refer to the "
+                        f"{meta.kind} with the key {meta.external_id}?"
                     ),
                 }
-                for num in chunk
+                for num, meta in chunk
             }
-            answers.update(self._client.decide_nouls(state, questions))
+            try:
+                answers.update(self._client.decide_nouls(state, questions))
+            except SystemOneRequestError as exc:
+                raise SystemOneRequestError(
+                    f"Commit {commit.revision_hash} ({len(state)} characters, {len(chunk)} questions): {exc}"
+                ) from exc
 
         linked_ids: list[Any] = []
         candidate_decisions: dict[str, Any] = {}
-        for num in candidate_nums:
-            prob = answers[f"ref_{num}"]
+        for meta in candidates:
+            prob = answers[f"ref_{meta.external_id}"]
             linked = prob >= self._cfg.threshold
             if linked:
-                linked_ids.append(candidates_by_id[num].issue.id)
-            meta = candidates_by_id[num]
-            candidate_decisions[num] = {
+                linked_ids.append(meta.issue.id)
+            candidate_decisions[meta.external_id] = {
                 "title": meta.title,
                 "is_pull_request": meta.is_pull_request,
                 "probability": prob,
@@ -252,24 +265,22 @@ class GpuLinkSHARK:
         commit_hash: str,
         commit_date: str,
         commit_message: str,
-        candidate_nums: list[str],
-        candidates_by_id: dict[str, CandidateMeta],
+        candidates: list[CandidateMeta],
     ) -> str:
         candidate_lines = []
-        for num in candidate_nums:
-            meta = candidates_by_id[num]
-            kind = "pull_request" if meta.is_pull_request else "issue"
+        for meta in candidates:
             candidate_lines.append(
-                f"- {num} (type={kind}, status={meta.status or 'unknown'}, "
+                f"- {meta.external_id} (type={meta.kind}, status={meta.status or 'unknown'}, "
                 f"created_at={meta.created_at_iso or 'unknown'}): {meta.title}"
             )
         candidates_block = "\n".join(candidate_lines)
         return (
             "You are a researcher validating data in a software repository. "
-            "Your task is to determine if a number within a commit message is a link to an issue "
-            "or pull request of the same repository.\n\n"
+            "Your task is to determine if a number within a commit message refers to a specific issue "
+            "or pull request.\n\n"
             "As input, you are provided with the repository name, the commit date, the commit message, "
-            "and for each candidate number its type (issue or pull_request), status, creation date, and title.\n\n"
+            "and for each candidate its key, type (issue or pull request, and the system it belongs to), status, "
+            "creation date, and title.\n\n"
             f"Repository: {repo_slug}\n"
             f"Commit hash: {commit_hash}\n"
             f"Commit date: {commit_date}\n"
@@ -299,26 +310,26 @@ class GpuLinkSHARK:
     @staticmethod
     def _extract_github_slug(url: str) -> str:
         if not url or "github" not in url.lower():
-            raise OptimalPathError(f"Expected a GitHub IssueSystem URL, got: {url!r}")
+            raise OptimalPathError(f"Expected a GitHub VCSSystem URL, got: {url!r}")
         match = _GH_SLUG_RE.search(url)
         if not match:
             raise OptimalPathError(f"Could not extract owner/repo slug from URL: {url!r}")
         slug = match.group("slug")
         return slug[:-4].lower() if slug.endswith(".git") else slug.lower()
 
-    @classmethod
-    def _latest_issue_systems(cls, issue_systems: list[Any]) -> dict[str, Any]:
-        """Map each GitHub repo slug to its most recently collected IssueSystem.
+    @staticmethod
+    def _latest_issue_systems(issue_systems: list[Any]) -> list[Any]:
+        """Return the most recently collected IssueSystem of each URL.
 
         issueSHARK creates a new IssueSystem on every run and stores changed issues as new documents, so using all
-        IssueSystems of a repository would link a commit to several versions of the same issue.
+        IssueSystems of a URL would link a commit to several versions of the same issue.
         """
         latest: dict[str, Any] = {}
         for issue_system in issue_systems:
-            slug = cls._extract_github_slug(issue_system.url)
-            if slug not in latest or issue_system.collection_date > latest[slug].collection_date:
-                latest[slug] = issue_system
-        return latest
+            url = issue_system.url
+            if url not in latest or issue_system.collection_date > latest[url].collection_date:
+                latest[url] = issue_system
+        return list(latest.values())
 
     @staticmethod
     def _get_single(queryset: Any, label: str) -> Any:
@@ -328,22 +339,39 @@ class GpuLinkSHARK:
         return items[0]
 
     @staticmethod
-    def _build_candidate_index(issue_system_id: Any) -> dict[str, CandidateMeta]:
-        index: dict[str, CandidateMeta] = {}
-        for issue in Issue.objects(issue_system_ids=issue_system_id):
-            if not issue.external_id:
-                raise OptimalPathError(f"Issue {issue.id} is missing external_id")
-            if issue.external_id in index:
-                raise OptimalPathError(f"Duplicate Issue external_id {issue.external_id!r}")
+    def _build_candidate_index(issue_systems: list[Any]) -> dict[str, list[CandidateMeta]]:
+        """Map each issue number to its issues in all systems: "123" to "123", but also to "ABC-123" and "XYZ-123"."""
+        index: dict[str, list[CandidateMeta]] = {}
+        seen: set[str] = set()
+        for issue_system in issue_systems:
+            if issue_system.type not in _ISSUE_SYSTEM_NAMES:
+                raise OptimalPathError(
+                    f"IssueSystem {issue_system.url} has type {issue_system.type!r}, "
+                    f"expected one of {sorted(_ISSUE_SYSTEM_NAMES)}"
+                )
+            for issue in Issue.objects(issue_system_ids=issue_system.id):
+                if not issue.external_id:
+                    raise OptimalPathError(f"Issue {issue.id} is missing external_id")
+                if issue.external_id in seen:
+                    raise OptimalPathError(f"Duplicate Issue external_id {issue.external_id!r}")
+                seen.add(issue.external_id)
+                number = issue.external_id.rpartition("-")[2]
+                if not number.isdigit():
+                    raise OptimalPathError(f"Issue external_id {issue.external_id!r} does not end with a number")
 
-            created_at = issue.created_at.isoformat() if getattr(issue, "created_at", None) else None
-            index[issue.external_id] = CandidateMeta(
-                external_id=issue.external_id,
-                issue=issue,
-                title=issue.title or "",
-                is_pull_request=bool(getattr(issue, "is_pull_request", False)),
-                status=getattr(issue, "status", None),
-                created_at_iso=created_at,
-            )
+                created_at = issue.created_at.isoformat() if getattr(issue, "created_at", None) else None
+                meta = CandidateMeta(
+                    external_id=issue.external_id,
+                    issue=issue,
+                    title=issue.title or "",
+                    is_pull_request=bool(getattr(issue, "is_pull_request", False)),
+                    status=getattr(issue, "status", None),
+                    created_at_iso=created_at,
+                    issue_system_id=issue_system.id,
+                    issue_system_name=_ISSUE_SYSTEM_NAMES[issue_system.type],
+                )
+                index.setdefault(number, []).append(meta)
 
+        for metas in index.values():
+            metas.sort(key=lambda meta: (meta.issue_system_name, meta.external_id))
         return index
