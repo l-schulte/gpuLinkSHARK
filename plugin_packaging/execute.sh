@@ -34,10 +34,29 @@ export APPTAINER_TMPDIR="/local/$USER/apptainer_tmp_$SLURM_JOB_ID"
 export APPTAINER_CACHEDIR="/local/$USER/apptainer_cache_$SLURM_JOB_ID"
 SGLANG_SIF="/shared/$USER/containers/sglang-clef.sif"
 GPULINK_SIF="$PLUGIN_PATH/gpulinkshark.sif"
-mkdir -p "$HF_HOME" "$APPTAINER_CONFIGDIR" "$APPTAINER_TMPDIR" "$APPTAINER_CACHEDIR" "/shared/$USER/containers"
+# The model server gets its own /tmp: SGLang puts a lock file there, which fails if another user on the node owns it.
+SERVER_TMPDIR="$APPTAINER_TMPDIR/server_tmp"
 
-[ -f "$SGLANG_SIF" ] || apptainer pull "$SGLANG_SIF" docker://lmsysorg/sglang:dev-clef
-[ -f "$GPULINK_SIF" ] || apptainer build "$GPULINK_SIF" "$PLUGIN_PATH/gpuLinkSHARK.def"
+# Stop the server and the linking with all their child processes before deleting the folders they write to.
+PROCESS_GROUPS=()
+cleanup() {
+    for SIGNAL in TERM KILL; do
+        kill -"$SIGNAL" -- "${PROCESS_GROUPS[@]}" 2>/dev/null || break
+        for _ in {1..10}; do
+            kill -0 -- "${PROCESS_GROUPS[@]}" 2>/dev/null || break 2
+            sleep 1
+        done
+    done
+    rm -rf "$APPTAINER_TMPDIR" "$APPTAINER_CACHEDIR"
+}
+trap cleanup EXIT
+
+mkdir -p "$HF_HOME" "$APPTAINER_CONFIGDIR" "$SERVER_TMPDIR" "$APPTAINER_CACHEDIR" "/shared/$USER/containers"
+
+# /home is not available on all compute nodes: set another HOME, and --ignore-subuid keeps Apptainer from mounting it.
+[ -f "$SGLANG_SIF" ] || HOME="$APPTAINER_TMPDIR" apptainer pull "$SGLANG_SIF" docker://lmsysorg/sglang:dev-clef
+# The .def file copies the sources with relative paths.
+[ -f "$GPULINK_SIF" ] || (cd "$PLUGIN_PATH" && HOME="$APPTAINER_TMPDIR" apptainer build --ignore-subuid "$GPULINK_SIF" gpuLinkSHARK.def)
 
 # One port per job, so that jobs on the same node do not use each other's model server.
 SERVER_PORT=$((20000 + SLURM_JOB_ID % 10000))
@@ -46,7 +65,7 @@ if (exec 3<>"/dev/tcp/127.0.0.1/$SERVER_PORT") 2>/dev/null; then
     exit 1
 fi
 
-apptainer exec --nv --bind "/shared/$USER:/shared/$USER" "$SGLANG_SIF" sglang serve \
+setsid apptainer exec --nv --bind "/shared/$USER:/shared/$USER" --bind "$SERVER_TMPDIR:/tmp" "$SGLANG_SIF" sglang serve \
     --model-path "${MODEL%%@*}" \
     --revision "${MODEL#*@}" \
     --host 127.0.0.1 \
@@ -54,12 +73,7 @@ apptainer exec --nv --bind "/shared/$USER:/shared/$USER" "$SGLANG_SIF" sglang se
     --mem-fraction-static 0.88 \
     --max-running-requests 8 &
 SGLANG_PID=$!
-
-cleanup() {
-    kill "$SGLANG_PID" 2>/dev/null || true
-    rm -rf "$APPTAINER_TMPDIR" "$APPTAINER_CACHEDIR"
-}
-trap cleanup EXIT
+PROCESS_GROUPS+=("-$SGLANG_PID")
 
 GPULINK_ARGS=(
     --db-database "$DB_DATABASE"
@@ -84,10 +98,23 @@ fi
 if [ -n "$SSL_ENABLED" ] && [ "$SSL_ENABLED" != "None" ]; then
     GPULINK_ARGS+=(--ssl)
 fi
+# Further arguments go to gpuLinkSHARK unchanged (used by --push-to-slurm).
+GPULINK_ARGS+=("${@:13}")
 
 APPTAINER_ARGS=(--bind "/shared/$USER:/shared/$USER")
 if [ -n "${PYCOSHARK_DEV:-}" ]; then
     APPTAINER_ARGS+=(--bind "$PYCOSHARK_DEV:/pycoSHARK:ro" --env PYTHONPATH=/pycoSHARK)
 fi
 
-apptainer exec "${APPTAINER_ARGS[@]}" "$GPULINK_SIF" python3 -m gpulinkshark.main "${GPULINK_ARGS[@]}"
+setsid apptainer exec "${APPTAINER_ARGS[@]}" "$GPULINK_SIF" python3 -m gpulinkshark.main "${GPULINK_ARGS[@]}" &
+LINK_PID=$!
+PROCESS_GROUPS+=("-$LINK_PID")
+
+# Whichever process ends first decides: the model server must not exit before the linking is done.
+STATUS=0
+wait -n -p ENDED_PID "$SGLANG_PID" "$LINK_PID" || STATUS=$?
+if [ "$ENDED_PID" = "$SGLANG_PID" ]; then
+    echo "ERROR: the model server exited with status $STATUS before gpuLinkSHARK was finished, see its output above" >&2
+    exit 1
+fi
+exit "$STATUS"
